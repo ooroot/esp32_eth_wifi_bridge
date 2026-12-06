@@ -90,6 +90,20 @@ static uint16_t ipv4_checksum(const uint8_t *hdr, int len) {
     return (uint16_t)(~sum);
 }
 
+static uint16_t udp_ipv4_checksum(const uint8_t src_ip[4], const uint8_t dst_ip[4],
+                                  const uint8_t *udp, uint16_t udp_len) {
+    uint32_t sum = 0;
+    sum += (uint32_t)((src_ip[0] << 8) | src_ip[1]) + (uint32_t)((src_ip[2] << 8) | src_ip[3]);
+    sum += (uint32_t)((dst_ip[0] << 8) | dst_ip[1]) + (uint32_t)((dst_ip[2] << 8) | dst_ip[3]);
+    sum += 17;
+    sum += udp_len;
+    for (int i = 0; i + 1 < udp_len; i += 2) sum += (uint32_t)((udp[i] << 8) | udp[i + 1]);
+    if (udp_len & 1) sum += (uint32_t)(udp[udp_len - 1] << 8);
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    uint16_t res = (uint16_t)(~sum);
+    return res == 0 ? 0xFFFF : res;
+}
+
 static void pick_client_ip(const uint8_t mac[6], uint8_t out_ip[4]) {
     out_ip[0] = 10;
     out_ip[1] = 254;
@@ -215,6 +229,10 @@ static void send_wifi_dhcp_cb(void *arg) {
     memcpy(opt + pos, FB_MASK, 4); pos += 4;
     // End
     opt[pos++] = 255;
+
+    uint16_t ucsum = udp_ipv4_checksum(ip + 12, ip + 16, udp, udp_len);
+    udp[6] = (uint8_t)(ucsum >> 8);
+    udp[7] = (uint8_t)(ucsum & 0xFF);
 
     // Send ONLY out Wi-Fi AP interface — physically cannot leak to ETH!
     s_ap_orig_tx(s_ap_netif, p);
@@ -382,22 +400,31 @@ bool field_ops_on_ap_rx(struct pbuf *p) {
 
     if (msg_type == 1) { // DHCPDISCOVER
         int slot = -1;
+        bool existing = false;
         for (int i = 0; i < MAX_PENDING_DHCP; i++) {
             if (s_pending[i].active && memcmp(s_pending[i].chaddr, chaddr, 6) == 0) {
                 slot = i;
+                existing = true;
                 break;
             }
             if (slot == -1 && !s_pending[i].active) slot = i;
         }
         if (slot < 0) slot = 0;
+        if (!existing || (now - s_pending[slot].discover_us) > 15000000LL) {
+            s_pending[slot].discover_us = now;
+            s_pending[slot].offered = false;
+        }
         s_pending[slot].active = true;
-        s_pending[slot].offered = false;
         s_pending[slot].xid = xid;
         s_pending[slot].flags = flags;
         memcpy(s_pending[slot].chaddr, chaddr, 6);
         pick_client_ip(chaddr, s_pending[slot].offer_ip);
-        s_pending[slot].discover_us = now;
-        return false; // Always forward DISCOVER to ETH first so real router can reply
+        if (!upstream_fresh && (now - s_pending[slot].discover_us) >= 1000000LL) {
+            s_pending[slot].offered = true;
+            s_fallback_dhcp_active = true;
+            queue_wifi_dhcp_reply(2, xid, flags, chaddr, s_pending[slot].offer_ip);
+        }
+        return false;
     }
 
     if (msg_type == 3) { // DHCPREQUEST
@@ -419,11 +446,15 @@ bool field_ops_on_ap_rx(struct pbuf *p) {
 }
 
 static void field_ops_task(void *arg) {
+    int sub_tick = 0;
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        vTaskDelay(pdMS_TO_TICKS(250));
         int64_t now = esp_timer_get_time();
+        sub_tick++;
 
         // 1. Snapshot 1-second wired-side stats
+        if (sub_tick >= 4) {
+        sub_tick = 0;
         uint32_t b = s_cur_bcast; s_cur_bcast = 0;
         uint32_t m = s_cur_mcast; s_cur_mcast = 0;
         uint32_t a = s_cur_arp;   s_cur_arp = 0;
@@ -448,6 +479,7 @@ static void field_ops_task(void *arg) {
         s_last_stats.upstream_dhcp_seen = (s_upstream_dhcp_us > 0 && (now - s_upstream_dhcp_us) < 60000000LL) || s_br_has_upstream_ip;
         s_last_stats.fallback_dhcp_active = s_fallback_dhcp_active;
         s_last_stats.fallback_br_ip_active = s_fallback_br_ip_active;
+        }
 
         if (op_mode != 0 || !auto_dhcp_enabled || dhcps_enabled) continue;
 
@@ -474,7 +506,7 @@ static void field_ops_task(void *arg) {
                 continue;
             }
             int64_t age = now - s_pending[i].discover_us;
-            if (!s_pending[i].offered && age >= 1600000LL) {
+            if (!s_pending[i].offered && age >= 1200000LL) {
                 s_pending[i].offered = true;
                 s_fallback_dhcp_active = true;
                 queue_wifi_dhcp_reply(2, s_pending[i].xid, s_pending[i].flags,
