@@ -976,8 +976,6 @@ void app_main(void)
     }
     free(web_disabled);
 
-    /* OTA rollback confirmation deferred until Wi-Fi & Web UI are up */
-
     /* OTA rollback support */
     const esp_partition_t *running = esp_ota_get_running_partition();
     esp_ota_img_states_t ota_state;

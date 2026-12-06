@@ -30,7 +30,7 @@ char *sta_passwd = NULL;
 bool eth_link_is_up = false;
 
 // Fallback DHCP constants: server 192.168.1.254, client pool 192.168.1.240..253 (primary .253)
-static const uint8_t FB_SRV_IP[4]  = {192, 168, 1, 254};
+static const uint8_t FB_SRV_IP[4]  = {10, 254, 254, 254};
 static const uint8_t FB_MASK[4]    = {255, 255, 255, 0};
 static const uint32_t FB_LEASE_SEC = 120; // Short 2-min lease for fast recovery when switching sites
 
@@ -91,9 +91,9 @@ static uint16_t ipv4_checksum(const uint8_t *hdr, int len) {
 }
 
 static void pick_client_ip(const uint8_t mac[6], uint8_t out_ip[4]) {
-    out_ip[0] = 192;
-    out_ip[1] = 168;
-    out_ip[2] = 1;
+    out_ip[0] = 10;
+    out_ip[1] = 254;
+    out_ip[2] = 254;
     // Prefer .253 for first client, else hash into .240..252
     int slot = 0;
     for (int i = 0; i < MAX_PENDING_DHCP; i++) {
@@ -403,7 +403,7 @@ bool field_ops_on_ap_rx(struct pbuf *p) {
     if (msg_type == 3) { // DHCPREQUEST
         bool targets_us = (has_srv_id && memcmp(srv_id, FB_SRV_IP, 4) == 0);
         bool renew_our_ip = (!has_srv_id && !upstream_fresh && has_req_ip &&
-                             req_ip[0] == 192 && req_ip[1] == 168 && req_ip[2] == 1 &&
+                             req_ip[0] == 10 && req_ip[1] == 254 && req_ip[2] == 254 &&
                              req_ip[3] >= 240 && req_ip[3] <= 253);
         if (targets_us || renew_our_ip) {
             uint8_t ip_out[4];
@@ -490,14 +490,14 @@ static void field_ops_task(void *arg) {
             if (!upstream_fresh && (s_fallback_dhcp_active || eth_waited || (!eth_link_is_up && get_uptime_seconds() >= 5))) {
                 esp_netif_dhcpc_stop(br_netif);
                 esp_netif_ip_info_t ipInfo = {0};
-                ipInfo.ip.addr = esp_ip4addr_aton("192.168.1.254");
+                ipInfo.ip.addr = esp_ip4addr_aton("10.254.254.254");
                 ipInfo.netmask.addr = esp_ip4addr_aton("255.255.255.0");
                 ipInfo.gw.addr = 0; // No fake gateway
                 if (esp_netif_set_ip_info(br_netif, &ipInfo) == ESP_OK) {
                     s_fallback_br_ip_active = true;
                     my_ip = ipInfo.ip.addr;
                     mdns_responder_set_ip(my_ip);
-                    ESP_LOGI(TAG, "No upstream DHCP; bridge fallback management IP active at 192.168.1.254 (no gateway)");
+                    ESP_LOGI(TAG, "No upstream DHCP; bridge fallback management IP active at 10.254.254.254 (no gateway)");
                 }
             }
         }

@@ -374,11 +374,67 @@ static esp_err_t stream_index_html(httpd_req_t *req, bool authenticated,
              (unsigned long)esp_get_free_heap_size());
     SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
 
+    /* Stream Work Mode & Field-Ops rows */
+    {
+        field_stats_t fst;
+        field_ops_get_stats(&fst);
+        snprintf(row, sizeof(row),
+                 "<tr><td>Work Mode:</td><td><strong style='color:#ffb300;'>%s</strong></td></tr>",
+                 op_mode == 1 ? "Mode B: Hotspot Share (STA &rarr; ETH)" : "Mode A: L2 Bridge (Debug)");
+        SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
+
+        if (op_mode == 0) {
+            snprintf(row, sizeof(row),
+                     "<tr><td>Wired Broadcast:</td><td>%lu pps (ARP %lu) · DHCP: %s</td></tr>",
+                     (unsigned long)fst.bcast_pps, (unsigned long)fst.arp_pps,
+                     fst.fallback_dhcp_active ? "Fallback (10.254.254.x)" : (fst.upstream_dhcp_seen ? "Upstream" : "Idle"));
+            SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
+        } else if (br_netif) {
+            esp_netif_pair_mac_ip_t pairs[CONFIG_LWIP_DHCPS_MAX_STATION_NUM];
+            memset(pairs, 0, sizeof(pairs));
+            if (esp_netif_dhcps_get_clients_by_mac(br_netif, CONFIG_LWIP_DHCPS_MAX_STATION_NUM, pairs) == ESP_OK) {
+                char clist[384] = "";
+                int pos = 0, cnt = 0;
+                for (int i = 0; i < CONFIG_LWIP_DHCPS_MAX_STATION_NUM; i++) {
+                    if (pairs[i].ip.addr != 0) {
+                        int w = snprintf(clist + pos, sizeof(clist) - pos,
+                                         "%s" IPSTR " (%02X:%02X:%02X:%02X:%02X:%02X)",
+                                         cnt > 0 ? "<br>" : "",
+                                         IP2STR(&pairs[i].ip),
+                                         pairs[i].mac[0], pairs[i].mac[1], pairs[i].mac[2],
+                                         pairs[i].mac[3], pairs[i].mac[4], pairs[i].mac[5]);
+                        if (w > 0 && pos + w < (int)sizeof(clist)) pos += w;
+                        cnt++;
+                    }
+                }
+                snprintf(row, sizeof(row), "<tr><td>ETH Clients:</td><td style='font-family:monospace;font-size:0.85rem;'>%s</td></tr>",
+                         cnt > 0 ? clist : "None");
+                SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
+            }
+        }
+    }
+
     /* Close status table */
     SEND_CHUNK(req, INDEX_CHUNK_STATUS_CLOSE, HTTPD_RESP_USE_STRLEN);
 
-    /* Navigation buttons */
+    /* Navigation buttons + 1-tap mode switch */
     SEND_CHUNK(req, INDEX_CHUNK_BUTTONS, HTTPD_RESP_USE_STRLEN);
+    if (authenticated || !password_protection_enabled) {
+        if (op_mode == 1) {
+            SEND_CHUNK(req,
+                "<div class='button-container' style='margin-top:0.5rem;'>"
+                "<a href='/config?field_save=1&amp;op_mode=0' class='nav-button' style='background:#2e7d32;color:#fff;'>Switch Back to Mode A (L2 Bridge)</a>"
+                "</div>", HTTPD_RESP_USE_STRLEN);
+        } else if (sta_ssid && sta_ssid[0] != '\0') {
+            char safe_s[96];
+            html_escape_to(safe_s, sizeof(safe_s), sta_ssid);
+            snprintf(row, sizeof(row),
+                "<div class='button-container' style='margin-top:0.5rem;'>"
+                "<a href='/config?field_save=1&amp;op_mode=1' class='nav-button' style='background:#1565c0;color:#fff;'>Switch to Mode B (Hotspot: %s)</a>"
+                "</div>", safe_s);
+            SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
+        }
+    }
 
     /* --- Auth UI Section (streamed directly) --- */
 
