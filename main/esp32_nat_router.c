@@ -743,6 +743,9 @@ static void share_mode_init(const char *ssid, const char *passwd) {
     esp_netif_dns_info_t def_dns = {};
     def_dns.ip.type = ESP_IPADDR_TYPE_V4;
     def_dns.ip.u_addr.ip4.addr = esp_ip4addr_aton("223.5.5.5");
+    uint8_t dhcps_offer_dns = 1;
+    esp_netif_dhcps_option(eth_port_netif, ESP_NETIF_OP_SET,
+                           ESP_NETIF_DOMAIN_NAME_SERVER, &dhcps_offer_dns, sizeof(dhcps_offer_dns));
     esp_netif_set_dns_info(eth_port_netif, ESP_NETIF_DNS_MAIN, &def_dns);
     esp_netif_dhcps_start(eth_port_netif);
 
@@ -972,6 +975,8 @@ void app_main(void)
         start_webserver((uint16_t)web_port_setting);
     }
     free(web_disabled);
+
+    /* OTA rollback confirmation deferred until Wi-Fi & Web UI are up */
 
     /* OTA rollback support */
     const esp_partition_t *running = esp_ota_get_running_partition();
