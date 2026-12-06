@@ -3,7 +3,11 @@ name: Build WT32-ETH01 OTA Firmware (GeekOps Dual-Mode)
 on:
   push:
     branches: [ master, main ]
+    tags: [ 'v*' ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build_wt32_ota:
@@ -32,3 +36,19 @@ jobs:
           name: wt32-eth01-geekops-ota-firmware
           path: out_ota/
           retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v3.1.0-geekops' }}
+          name: WT32-ETH01 GeekOps Dual-Mode (${{ github.ref_type == 'tag' && github.ref_name || 'v3.1.0-geekops' }})
+          body: |
+            基于 `martin-ger/esp32_eth_wifi_bridge` (v3.1.0, ESP-IDF v5.5.4) 定制的 WT32-ETH01 双模固件：
+            - **模式 A（默认 · L2 透明网桥）**：单向延迟兜底 DHCP（绝不向有线口泄露、无假网关）、有线侧广播统计接口 `/api/field`、关闭 Wi-Fi 省电（`WIFI_PS_NONE`）。
+            - **模式 B（手机热点共享 · STA → ETH NAT）**：把手机 4G/5G 热点共享到 RJ45（`192.168.50.1/24`），30 秒连不上热点自动回退模式 A。
+            - **OTA 升级**：网页后台 `/config` → `Firmware Update (OTA)` 直接上传 `wt32-eth01-geekops-ota.bin`（已将回滚确认延后至 Wi-Fi 与网页启动之后）。
+          files: |
+            out_ota/wt32-eth01-geekops-ota.bin
+            out_ota/bootloader.bin
+            out_ota/partition-table.bin
+            out_ota/ota_data_initial.bin
