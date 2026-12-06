@@ -1,0 +1,514 @@
+/* Field-ops extensions for WT32-ETH01 (GeekOps companion):
+ * - Wi-Fi-only delayed fallback DHCP responder (RFC 2131, Option 3 omitted -> no fake gateway)
+ * - Wired-side (ETH RX) broadcast / multicast / ARP / top-talker pps monitoring
+ */
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_netif.h"
+#include "lwip/pbuf.h"
+#include "lwip/tcpip.h"
+#include "lwip/ip_addr.h"
+#include "field_ops.h"
+#include "router_config.h"
+#include "wifi_config.h"
+#include "mdns_responder.h"
+
+static const char *TAG = "field_ops";
+extern bool has_static_ip;
+
+// Global dual-mode & auto-DHCP state
+int  op_mode = 0;
+bool auto_dhcp_enabled = true;
+char *sta_ssid = NULL;
+char *sta_passwd = NULL;
+bool eth_link_is_up = false;
+
+// Fallback DHCP constants: server 192.168.1.254, client pool 192.168.1.240..253 (primary .253)
+static const uint8_t FB_SRV_IP[4]  = {192, 168, 1, 254};
+static const uint8_t FB_MASK[4]    = {255, 255, 255, 0};
+static const uint32_t FB_LEASE_SEC = 120; // Short 2-min lease for fast recovery when switching sites
+
+static struct netif *s_ap_netif = NULL;
+static netif_linkoutput_fn s_ap_orig_tx = NULL;
+static uint8_t s_ap_mac[6] = {0x02, 0x00, 0x5E, 0x32, 0x01, 0xFE};
+
+// Upstream DHCP & bridge state
+static volatile int64_t s_upstream_dhcp_us = 0;
+static volatile int64_t s_eth_up_us = 0;
+static volatile bool s_br_has_upstream_ip = false;
+static volatile bool s_fallback_dhcp_active = false;
+static volatile bool s_fallback_br_ip_active = false;
+static volatile bool s_need_revert_dhcpc = false;
+
+// Pending Wi-Fi DHCPDISCOVER table (max 4 concurrent clients)
+#define MAX_PENDING_DHCP 4
+typedef struct {
+    bool     active;
+    bool     offered;
+    uint32_t xid;
+    uint16_t flags;
+    uint8_t  chaddr[6];
+    uint8_t  offer_ip[4];
+    int64_t  discover_us;
+} pending_dhcp_t;
+
+static pending_dhcp_t s_pending[MAX_PENDING_DHCP];
+
+// Wired-side 1-second rolling counters
+#define MAX_TALKERS 8
+typedef struct {
+    uint8_t  mac[6];
+    uint32_t cnt;
+} talker_slot_t;
+
+static volatile uint32_t s_cur_bcast = 0, s_cur_mcast = 0, s_cur_arp = 0, s_cur_rx = 0;
+static talker_slot_t s_cur_talkers[MAX_TALKERS];
+static field_stats_t s_last_stats;
+
+static inline uint16_t rd16(const uint8_t *b) {
+    return (uint16_t)((b[0] << 8) | b[1]);
+}
+
+static inline uint32_t rd32(const uint8_t *b) {
+    return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+}
+
+static uint16_t ipv4_checksum(const uint8_t *hdr, int len) {
+    uint32_t sum = 0;
+    for (int i = 0; i < len; i += 2) {
+        sum += (uint32_t)((hdr[i] << 8) | hdr[i + 1]);
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return (uint16_t)(~sum);
+}
+
+static void pick_client_ip(const uint8_t mac[6], uint8_t out_ip[4]) {
+    out_ip[0] = 192;
+    out_ip[1] = 168;
+    out_ip[2] = 1;
+    // Prefer .253 for first client, else hash into .240..252
+    int slot = 0;
+    for (int i = 0; i < MAX_PENDING_DHCP; i++) {
+        if (s_pending[i].active && memcmp(s_pending[i].chaddr, mac, 6) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == 0) {
+        out_ip[3] = 253;
+    } else {
+        out_ip[3] = (uint8_t)(240 + (mac[5] % 13));
+    }
+}
+
+typedef struct {
+    uint8_t  msg_type; // 2 = OFFER, 5 = ACK
+    uint32_t xid;
+    uint16_t flags;
+    uint8_t  chaddr[6];
+    uint8_t  yiaddr[4];
+} dhcp_tx_req_t;
+
+// Runs strictly on lwIP tcpip_thread — injects directly to Wi-Fi AP TX, NEVER to ETH!
+static void send_wifi_dhcp_cb(void *arg) {
+    dhcp_tx_req_t *req = (dhcp_tx_req_t *)arg;
+    if (!req) return;
+    if (s_ap_netif == NULL || s_ap_orig_tx == NULL) {
+        free(req);
+        return;
+    }
+
+    // Ethernet(14) + IPv4(20) + UDP(8) + BOOTP(240) + Options(32) = 314 bytes
+    const uint16_t dhcp_payload_len = 240 + 32;
+    const uint16_t udp_len = 8 + dhcp_payload_len;
+    const uint16_t ip_len = 20 + udp_len;
+    const uint16_t total_len = 14 + ip_len;
+
+    struct pbuf *p = pbuf_alloc(PBUF_RAW, total_len, PBUF_RAM);
+    if (!p) {
+        free(req);
+        return;
+    }
+    uint8_t *pkt = (uint8_t *)p->payload;
+    memset(pkt, 0, total_len);
+
+    // 1. Ethernet header (14B)
+    bool bcast = (req->flags & 0x8000) != 0;
+    if (bcast) {
+        memset(pkt, 0xFF, 6);
+    } else {
+        memcpy(pkt, req->chaddr, 6);
+    }
+    memcpy(pkt + 6, s_ap_mac, 6);
+    pkt[12] = 0x08;
+    pkt[13] = 0x00; // IPv4
+
+    // 2. IPv4 header (20B)
+    uint8_t *ip = pkt + 14;
+    ip[0] = 0x45;
+    ip[2] = (uint8_t)(ip_len >> 8);
+    ip[3] = (uint8_t)(ip_len & 0xFF);
+    ip[4] = (uint8_t)(req->xid >> 8);
+    ip[5] = (uint8_t)(req->xid & 0xFF);
+    ip[8] = 64;   // TTL
+    ip[9] = 17;   // UDP
+    memcpy(ip + 12, FB_SRV_IP, 4);
+    if (bcast) {
+        memset(ip + 16, 0xFF, 4);
+    } else {
+        memcpy(ip + 16, req->yiaddr, 4);
+    }
+    uint16_t csum = ipv4_checksum(ip, 20);
+    ip[10] = (uint8_t)(csum >> 8);
+    ip[11] = (uint8_t)(csum & 0xFF);
+
+    // 3. UDP header (8B): src=67, dst=68, checksum=0 (valid in IPv4)
+    uint8_t *udp = ip + 20;
+    udp[0] = 0; udp[1] = 67;
+    udp[2] = 0; udp[3] = 68;
+    udp[4] = (uint8_t)(udp_len >> 8);
+    udp[5] = (uint8_t)(udp_len & 0xFF);
+    udp[6] = 0; udp[7] = 0;
+
+    // 4. BOOTP / DHCP payload (240B + options)
+    uint8_t *d = udp + 8;
+    d[0] = 2; // BOOTREPLY
+    d[1] = 1; // Ethernet
+    d[2] = 6; // MAC len
+    d[4] = (uint8_t)(req->xid >> 24);
+    d[5] = (uint8_t)(req->xid >> 16);
+    d[6] = (uint8_t)(req->xid >> 8);
+    d[7] = (uint8_t)(req->xid & 0xFF);
+    d[10] = (uint8_t)(req->flags >> 8);
+    d[11] = (uint8_t)(req->flags & 0xFF);
+    memcpy(d + 16, req->yiaddr, 4);  // yiaddr
+    memcpy(d + 20, FB_SRV_IP, 4);    // siaddr
+    memcpy(d + 28, req->chaddr, 6);  // chaddr
+
+    // Magic cookie
+    d[236] = 99; d[237] = 130; d[238] = 83; d[239] = 99;
+
+    // Options — intentionally OMIT Option 3 (Router/Gateway) so phone has NO fake gateway!
+    uint8_t *opt = d + 240;
+    int pos = 0;
+    // Option 53: DHCP Message Type
+    opt[pos++] = 53; opt[pos++] = 1; opt[pos++] = req->msg_type;
+    // Option 54: Server Identifier
+    opt[pos++] = 54; opt[pos++] = 4;
+    memcpy(opt + pos, FB_SRV_IP, 4); pos += 4;
+    // Option 51: IP Address Lease Time (120s)
+    opt[pos++] = 51; opt[pos++] = 4;
+    opt[pos++] = (uint8_t)(FB_LEASE_SEC >> 24);
+    opt[pos++] = (uint8_t)(FB_LEASE_SEC >> 16);
+    opt[pos++] = (uint8_t)(FB_LEASE_SEC >> 8);
+    opt[pos++] = (uint8_t)(FB_LEASE_SEC & 0xFF);
+    // Option 1: Subnet Mask
+    opt[pos++] = 1; opt[pos++] = 4;
+    memcpy(opt + pos, FB_MASK, 4); pos += 4;
+    // End
+    opt[pos++] = 255;
+
+    // Send ONLY out Wi-Fi AP interface — physically cannot leak to ETH!
+    s_ap_orig_tx(s_ap_netif, p);
+    pbuf_free(p);
+
+    ESP_LOGI(TAG, "Wi-Fi fallback DHCP %s -> %u.%u.%u.%u (no gateway, lease %lus)",
+             req->msg_type == 2 ? "OFFER" : "ACK",
+             req->yiaddr[0], req->yiaddr[1], req->yiaddr[2], req->yiaddr[3],
+             (unsigned long)FB_LEASE_SEC);
+    free(req);
+}
+
+static void queue_wifi_dhcp_reply(uint8_t msg_type, uint32_t xid, uint16_t flags,
+                                  const uint8_t chaddr[6], const uint8_t yiaddr[4]) {
+    dhcp_tx_req_t *req = (dhcp_tx_req_t *)malloc(sizeof(dhcp_tx_req_t));
+    if (!req) return;
+    req->msg_type = msg_type;
+    req->xid = xid;
+    req->flags = flags;
+    memcpy(req->chaddr, chaddr, 6);
+    memcpy(req->yiaddr, yiaddr, 4);
+    if (tcpip_callback(send_wifi_dhcp_cb, req) != ERR_OK) {
+        free(req);
+    }
+}
+
+void field_ops_set_ap_tx(struct netif *netif, netif_linkoutput_fn orig_linkoutput) {
+    s_ap_netif = netif;
+    s_ap_orig_tx = orig_linkoutput;
+    if (netif && netif->hwaddr_len == 6) {
+        memcpy(s_ap_mac, netif->hwaddr, 6);
+    }
+}
+
+void field_ops_on_eth_link(bool up) {
+    eth_link_is_up = up;
+    if (up) {
+        s_eth_up_us = esp_timer_get_time();
+        s_upstream_dhcp_us = 0;
+        if (s_fallback_br_ip_active) {
+            s_need_revert_dhcpc = true;
+        }
+    } else {
+        s_br_has_upstream_ip = false;
+        s_upstream_dhcp_us = 0;
+    }
+}
+
+void field_ops_on_bridge_got_upstream_ip(void) {
+    if (!s_fallback_br_ip_active) {
+        s_br_has_upstream_ip = true;
+        s_upstream_dhcp_us = esp_timer_get_time();
+        s_fallback_dhcp_active = false;
+    }
+}
+
+// Fast ETH RX hook (runs on lwIP/ETH RX path)
+void IRAM_ATTR field_ops_on_eth_rx(struct pbuf *p) {
+    if (!p || p->tot_len < 14) return;
+    s_cur_rx++;
+
+    uint8_t hdr_buf[64];
+    const uint8_t *hdr;
+    uint16_t avail = p->len;
+    if (avail >= 42) {
+        hdr = (const uint8_t *)p->payload;
+    } else {
+        uint16_t cp = p->tot_len < sizeof(hdr_buf) ? p->tot_len : sizeof(hdr_buf);
+        pbuf_copy_partial(p, hdr_buf, cp, 0);
+        hdr = hdr_buf;
+        avail = cp;
+    }
+
+    const uint8_t *dst = hdr;
+    const uint8_t *src = hdr + 6;
+    uint16_t ethertype = rd16(hdr + 12);
+
+    bool is_bcast = (dst[0] == 0xFF && dst[1] == 0xFF && dst[2] == 0xFF &&
+                     dst[3] == 0xFF && dst[4] == 0xFF && dst[5] == 0xFF);
+    if (is_bcast) {
+        s_cur_bcast++;
+        if (ethertype == 0x0806) s_cur_arp++;
+        // Track top broadcast talker MAC (8-slot table)
+        int empty = -1;
+        for (int i = 0; i < MAX_TALKERS; i++) {
+            if (s_cur_talkers[i].cnt > 0 && memcmp(s_cur_talkers[i].mac, src, 6) == 0) {
+                s_cur_talkers[i].cnt++;
+                empty = -2;
+                break;
+            }
+            if (empty == -1 && s_cur_talkers[i].cnt == 0) empty = i;
+        }
+        if (empty >= 0) {
+            memcpy(s_cur_talkers[empty].mac, src, 6);
+            s_cur_talkers[empty].cnt = 1;
+        }
+    } else if (dst[0] & 1) {
+        s_cur_mcast++;
+    }
+
+    // Detect upstream DHCP server reply (IPv4 UDP src=67 -> dst=68)
+    if (ethertype == 0x0800 && avail >= 42) {
+        uint8_t ihl = (hdr[14] & 0x0F) * 4;
+        if (ihl >= 20 && hdr[14 + 9] == 17 && avail >= 14 + ihl + 8) {
+            uint16_t sport = rd16(hdr + 14 + ihl);
+            uint16_t dport = rd16(hdr + 14 + ihl + 2);
+            if (sport == 67 && dport == 68) {
+                s_upstream_dhcp_us = esp_timer_get_time();
+                if (s_fallback_br_ip_active) {
+                    s_need_revert_dhcpc = true;
+                }
+            }
+        }
+    }
+}
+
+// AP RX hook: sniff Wi-Fi phone DHCPDISCOVER / DHCPREQUEST
+bool field_ops_on_ap_rx(struct pbuf *p) {
+    if (op_mode != 0 || !auto_dhcp_enabled || dhcps_enabled) return false;
+    if (!p || p->tot_len < 14 + 20 + 8 + 244) return false;
+
+    uint8_t buf[360];
+    uint16_t cp = p->tot_len < sizeof(buf) ? p->tot_len : sizeof(buf);
+    pbuf_copy_partial(p, buf, cp, 0);
+
+    if (rd16(buf + 12) != 0x0800) return false;
+    uint8_t ihl = (buf[14] & 0x0F) * 4;
+    if (ihl < 20 || buf[14 + 9] != 17) return false;
+    int udp_off = 14 + ihl;
+    if (cp < udp_off + 8 + 244) return false;
+    uint16_t sport = rd16(buf + udp_off);
+    uint16_t dport = rd16(buf + udp_off + 2);
+    if (sport != 68 || dport != 67) return false;
+
+    const uint8_t *d = buf + udp_off + 8;
+    if (d[0] != 1) return false; // BOOTREQUEST only
+    if (d[236] != 99 || d[237] != 130 || d[238] != 83 || d[239] != 99) return false;
+
+    uint32_t xid = rd32(d + 4);
+    uint16_t flags = rd16(d + 10);
+    const uint8_t *chaddr = d + 28;
+
+    // Parse DHCP options
+    uint8_t msg_type = 0;
+    uint8_t req_ip[4] = {0};
+    uint8_t srv_id[4] = {0};
+    bool has_req_ip = false, has_srv_id = false;
+    int opt_end = cp - (udp_off + 8);
+    int pos = 240;
+    while (pos < opt_end) {
+        uint8_t code = d[pos++];
+        if (code == 0) continue;
+        if (code == 255) break;
+        if (pos >= opt_end) break;
+        uint8_t olen = d[pos++];
+        if (pos + olen > opt_end) break;
+        if (code == 53 && olen >= 1) msg_type = d[pos];
+        else if (code == 50 && olen == 4) { memcpy(req_ip, d + pos, 4); has_req_ip = true; }
+        else if (code == 54 && olen == 4) { memcpy(srv_id, d + pos, 4); has_srv_id = true; }
+        pos += olen;
+    }
+
+    int64_t now = esp_timer_get_time();
+    bool upstream_fresh = (s_upstream_dhcp_us > 0 && (now - s_upstream_dhcp_us) < 15000000LL) || s_br_has_upstream_ip;
+
+    if (msg_type == 1) { // DHCPDISCOVER
+        int slot = -1;
+        for (int i = 0; i < MAX_PENDING_DHCP; i++) {
+            if (s_pending[i].active && memcmp(s_pending[i].chaddr, chaddr, 6) == 0) {
+                slot = i;
+                break;
+            }
+            if (slot == -1 && !s_pending[i].active) slot = i;
+        }
+        if (slot < 0) slot = 0;
+        s_pending[slot].active = true;
+        s_pending[slot].offered = false;
+        s_pending[slot].xid = xid;
+        s_pending[slot].flags = flags;
+        memcpy(s_pending[slot].chaddr, chaddr, 6);
+        pick_client_ip(chaddr, s_pending[slot].offer_ip);
+        s_pending[slot].discover_us = now;
+        return false; // Always forward DISCOVER to ETH first so real router can reply
+    }
+
+    if (msg_type == 3) { // DHCPREQUEST
+        bool targets_us = (has_srv_id && memcmp(srv_id, FB_SRV_IP, 4) == 0);
+        bool renew_our_ip = (!has_srv_id && !upstream_fresh && has_req_ip &&
+                             req_ip[0] == 192 && req_ip[1] == 168 && req_ip[2] == 1 &&
+                             req_ip[3] >= 240 && req_ip[3] <= 253);
+        if (targets_us || renew_our_ip) {
+            uint8_t ip_out[4];
+            if (has_req_ip) memcpy(ip_out, req_ip, 4);
+            else pick_client_ip(chaddr, ip_out);
+            s_fallback_dhcp_active = true;
+            queue_wifi_dhcp_reply(5, xid, flags, chaddr, ip_out);
+            return true; // Consume locally; do not spam ETH with request for virtual server
+        }
+    }
+
+    return false;
+}
+
+static void field_ops_task(void *arg) {
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        int64_t now = esp_timer_get_time();
+
+        // 1. Snapshot 1-second wired-side stats
+        uint32_t b = s_cur_bcast; s_cur_bcast = 0;
+        uint32_t m = s_cur_mcast; s_cur_mcast = 0;
+        uint32_t a = s_cur_arp;   s_cur_arp = 0;
+        uint32_t r = s_cur_rx;    s_cur_rx = 0;
+
+        uint32_t best_cnt = 0;
+        uint8_t best_mac[6] = {0};
+        for (int i = 0; i < MAX_TALKERS; i++) {
+            if (s_cur_talkers[i].cnt > best_cnt) {
+                best_cnt = s_cur_talkers[i].cnt;
+                memcpy(best_mac, s_cur_talkers[i].mac, 6);
+            }
+            s_cur_talkers[i].cnt = 0;
+        }
+
+        s_last_stats.bcast_pps = b;
+        s_last_stats.mcast_pps = m;
+        s_last_stats.arp_pps = a;
+        s_last_stats.rx_pps = r;
+        memcpy(s_last_stats.top_mac, best_mac, 6);
+        s_last_stats.top_pps = best_cnt;
+        s_last_stats.upstream_dhcp_seen = (s_upstream_dhcp_us > 0 && (now - s_upstream_dhcp_us) < 60000000LL) || s_br_has_upstream_ip;
+        s_last_stats.fallback_dhcp_active = s_fallback_dhcp_active;
+        s_last_stats.fallback_br_ip_active = s_fallback_br_ip_active;
+
+        if (op_mode != 0 || !auto_dhcp_enabled || dhcps_enabled) continue;
+
+        bool upstream_fresh = (s_upstream_dhcp_us > 0 && (now - s_upstream_dhcp_us) < 15000000LL) || s_br_has_upstream_ip;
+
+        // 2. Revert fallback bridge IP to DHCP client if upstream DHCP appeared or ETH re-linked
+        if (s_need_revert_dhcpc && br_netif) {
+            s_need_revert_dhcpc = false;
+            if (s_fallback_br_ip_active) {
+                ESP_LOGI(TAG, "Reverting bridge management IP to DHCP client");
+                s_fallback_br_ip_active = false;
+                s_fallback_dhcp_active = false;
+                esp_netif_ip_info_t zero = {0};
+                esp_netif_set_ip_info(br_netif, &zero);
+                esp_netif_dhcpc_start(br_netif);
+            }
+        }
+
+        // 3. Process delayed Wi-Fi-only fallback DHCP offers (after 1.6s with no upstream DHCP)
+        for (int i = 0; i < MAX_PENDING_DHCP; i++) {
+            if (!s_pending[i].active) continue;
+            if (upstream_fresh) {
+                s_pending[i].active = false;
+                continue;
+            }
+            int64_t age = now - s_pending[i].discover_us;
+            if (!s_pending[i].offered && age >= 1600000LL) {
+                s_pending[i].offered = true;
+                s_fallback_dhcp_active = true;
+                queue_wifi_dhcp_reply(2, s_pending[i].xid, s_pending[i].flags,
+                                      s_pending[i].chaddr, s_pending[i].offer_ip);
+            } else if (age > 15000000LL) {
+                s_pending[i].active = false;
+            }
+        }
+
+        // 4. Assign fallback management IP 192.168.1.254/24 (gw 0.0.0.0) on isolated switch so Web UI + /api/field stay reachable
+        if (!has_static_ip && !s_br_has_upstream_ip && !s_fallback_br_ip_active && br_netif) {
+            bool eth_waited = (eth_link_is_up && s_eth_up_us > 0 && (now - s_eth_up_us) >= 4000000LL);
+            if (!upstream_fresh && (s_fallback_dhcp_active || eth_waited || (!eth_link_is_up && get_uptime_seconds() >= 5))) {
+                esp_netif_dhcpc_stop(br_netif);
+                esp_netif_ip_info_t ipInfo = {0};
+                ipInfo.ip.addr = esp_ip4addr_aton("192.168.1.254");
+                ipInfo.netmask.addr = esp_ip4addr_aton("255.255.255.0");
+                ipInfo.gw.addr = 0; // No fake gateway
+                if (esp_netif_set_ip_info(br_netif, &ipInfo) == ESP_OK) {
+                    s_fallback_br_ip_active = true;
+                    my_ip = ipInfo.ip.addr;
+                    mdns_responder_set_ip(my_ip);
+                    ESP_LOGI(TAG, "No upstream DHCP; bridge fallback management IP active at 192.168.1.254 (no gateway)");
+                }
+            }
+        }
+    }
+}
+
+void field_ops_start(void) {
+    xTaskCreate(field_ops_task, "field_ops", 3072, NULL, 4, NULL);
+}
+
+void field_ops_get_stats(field_stats_t *out) {
+    if (!out) return;
+    *out = s_last_stats;
+}

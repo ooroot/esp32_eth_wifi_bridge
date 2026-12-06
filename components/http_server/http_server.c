@@ -28,6 +28,8 @@
 #include "pages.h"
 #include "favicon_png.h"
 #include "router_globals.h"
+#include "field_ops.h"
+#include "esp_eth.h"
 #include "remote_console.h"
 #include "pcap_capture.h"
 #include "esp_ota_ops.h"
@@ -809,6 +811,75 @@ static esp_err_t index_post_handler(httpd_req_t *req)
     return stream_index_html(req, authenticated, password_protection_enabled, login_message);
 }
 
+
+extern esp_eth_handle_t eth_handle;
+
+static esp_err_t api_field_get_handler(httpd_req_t *req)
+{
+    field_stats_t st;
+    field_ops_get_stats(&st);
+
+    int eth_speed = 0;
+    const char *eth_duplex = "unknown";
+    if (eth_handle && eth_link_is_up) {
+        eth_speed_t sp = ETH_SPEED_10M;
+        eth_duplex_t dp = ETH_DUPLEX_HALF;
+        if (esp_eth_ioctl(eth_handle, ETH_CMD_G_SPEED, &sp) == ESP_OK) {
+            eth_speed = (sp == ETH_SPEED_100M) ? 100 : 10;
+        }
+        if (esp_eth_ioctl(eth_handle, ETH_CMD_G_DUPLEX_MODE, &dp) == ESP_OK) {
+            eth_duplex = (dp == ETH_DUPLEX_FULL) ? "full" : "half";
+        }
+    }
+
+    char ip_str[16] = "";
+    if (my_ip != 0) {
+        esp_ip4_addr_t addr = { .addr = my_ip };
+        snprintf(ip_str, sizeof(ip_str), IPSTR, IP2STR(&addr));
+    }
+
+    char top_mac_str[18] = "";
+    if (st.top_pps > 0) {
+        snprintf(top_mac_str, sizeof(top_mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 st.top_mac[0], st.top_mac[1], st.top_mac[2],
+                 st.top_mac[3], st.top_mac[4], st.top_mac[5]);
+    }
+
+    const esp_app_desc_t *app_desc = esp_app_get_description();
+    const char *dhcp_mode = (op_mode == 1) ? "share_nat"
+                          : (st.fallback_dhcp_active ? "fallback"
+                          : (st.upstream_dhcp_seen ? "upstream" : "idle"));
+
+    char json[512];
+    int n = snprintf(json, sizeof(json),
+        "{\"ver\":\"%s\",\"mode\":\"%s\",\"eth_up\":%s,\"eth_speed\":%d,"
+        "\"eth_duplex\":\"%s\",\"dhcp_mode\":\"%s\",\"fallback_active\":%s,"
+        "\"ip\":\"%s\",\"bcast_pps\":%lu,\"mcast_pps\":%lu,\"arp_pps\":%lu,"
+        "\"rx_pps\":%lu,\"top_mac\":\"%s\",\"top_pps\":%lu,"
+        "\"sta_count\":%u,\"uptime\":%lu}",
+        app_desc ? app_desc->version : "3.1.0-geekops",
+        op_mode == 1 ? "share" : "bridge",
+        eth_link_is_up ? "true" : "false",
+        eth_speed, eth_duplex, dhcp_mode,
+        st.fallback_dhcp_active ? "true" : "false",
+        ip_str,
+        (unsigned long)st.bcast_pps, (unsigned long)st.mcast_pps,
+        (unsigned long)st.arp_pps, (unsigned long)st.rx_pps,
+        top_mac_str, (unsigned long)st.top_pps,
+        (unsigned)connect_count, (unsigned long)get_uptime_seconds());
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_send(req, json, n);
+    return ESP_OK;
+}
+
+static httpd_uri_t api_fieldp = {
+    .uri       = "/api/field",
+    .method    = HTTP_GET,
+    .handler   = api_field_get_handler,
+};
+
 static httpd_uri_t indexp = {
     .uri       = "/",
     .method    = HTTP_GET,
@@ -1103,6 +1174,45 @@ static esp_err_t config_get_handler(httpd_req_t *req)
                 httpd_resp_send(req, NULL, 0);
                 return ESP_OK;
             }
+            /* Handle Field-Ops Dual Mode & Auto Fallback DHCP settings */
+            if (httpd_query_key_value(buf, "field_save", param1, sizeof(param1)) == ESP_OK) {
+                if (httpd_query_key_value(buf, "auto_dhcp", param1, sizeof(param1)) == ESP_OK) {
+                    int ad = atoi(param1) != 0 ? 1 : 0;
+                    set_config_param_int("auto_dhcp", ad);
+                    auto_dhcp_enabled = (ad != 0);
+                }
+                if (httpd_query_key_value(buf, "sta_ssid", param1, sizeof(param1)) == ESP_OK) {
+                    preprocess_string(param1);
+                    set_config_param_str("sta_ssid", param1);
+                    free(sta_ssid);
+                    sta_ssid = strdup(param1);
+                }
+                if (httpd_query_key_value(buf, "sta_passwd", param1, sizeof(param1)) == ESP_OK) {
+                    preprocess_string(param1);
+                    if (param1[0] != '\0') {
+                        set_config_param_str("sta_passwd", param1);
+                        free(sta_passwd);
+                        sta_passwd = strdup(param1);
+                    }
+                }
+                if (httpd_query_key_value(buf, "op_mode", param1, sizeof(param1)) == ESP_OK) {
+                    int om = atoi(param1) == 1 ? 1 : 0;
+                    if (om == 1 && (!sta_ssid || sta_ssid[0] == '\0')) {
+                        om = 0;
+                        ESP_LOGW(TAG, "Hotspot Share mode requires Hotspot SSID; keeping Bridge mode");
+                    }
+                    set_config_param_int("op_mode", om);
+                    op_mode = om;
+                }
+                ESP_LOGI(TAG, "Field Ops settings saved via web (mode=%d, auto_dhcp=%d)", op_mode, auto_dhcp_enabled ? 1 : 0);
+                esp_timer_start_once(restart_timer, 500000);
+                free(buf);
+                httpd_resp_set_status(req, "303 See Other");
+                httpd_resp_set_hdr(req, "Location", "/config");
+                httpd_resp_send(req, NULL, 0);
+                return ESP_OK;
+            }
+
         }
         free(buf);
     }
@@ -1211,6 +1321,20 @@ static esp_err_t config_get_handler(httpd_req_t *req)
         SEND_CHUNK(req, section, HTTPD_RESP_USE_STRLEN);
     }
 
+
+    /* Chunk 5c: Field Ops Dual Mode & Auto Fallback DHCP */
+    {
+        char safe_sta_ssid[128] = "";
+        if (sta_ssid && sta_ssid[0]) html_escape_to(safe_sta_ssid, sizeof(safe_sta_ssid), sta_ssid);
+        snprintf(section, sizeof(section), CONFIG_CHUNK_FIELD_OPS,
+            op_mode == 0 ? "checked" : "",
+            op_mode == 1 ? "checked" : "",
+            auto_dhcp_enabled ? "checked" : "",
+            auto_dhcp_enabled ? "" : "checked",
+            safe_sta_ssid);
+        SEND_CHUNK(req, section, HTTPD_RESP_USE_STRLEN);
+    }
+
     /* Chunk 6: Hostname */
     snprintf(section, sizeof(section), CONFIG_CHUNK_HOSTNAME,
         hostname, hostname);
@@ -1310,7 +1434,7 @@ httpd_handle_t start_webserver(uint16_t port)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = port;
     config.stack_size = 16384;
-    config.max_uri_handlers = 6;
+    config.max_uri_handlers = 8;
     config.max_uri_len = 1024;
     config.open_fn = http_open_fn;
     /* Fail a stalled send/recv fast (default 5s) so an abandoned connection
@@ -1340,6 +1464,7 @@ httpd_handle_t start_webserver(uint16_t port)
         httpd_register_uri_handler(server, &favicon_uri);
         httpd_register_uri_handler(server, &ota_uploadp);
         httpd_register_uri_handler(server, &factory_resetp);
+        httpd_register_uri_handler(server, &api_fieldp);
 
         return server;
     }

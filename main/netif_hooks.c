@@ -20,6 +20,7 @@
 #include "pcap_capture.h"
 #include "router_config.h"
 #include "wifi_config.h"
+#include "field_ops.h"
 
 extern esp_netif_t *eth_port_netif;
 extern esp_netif_t *wifi_port_netif;
@@ -133,6 +134,9 @@ void format_bytes_human(uint64_t bytes, char *buf, size_t len) {
 
 // ETH port input hook: count received bytes, PCAP capture
 static IRAM_ATTR err_t netif_input_hook(struct pbuf *p, struct netif *netif) {
+    // Field-ops wired-side broadcast/loop stats & upstream DHCP sniff
+    field_ops_on_eth_rx(p);
+
     // PCAP capture (ETH interface)
     if (pcap_should_capture(false, false)) {
         pcap_capture_packet(p);
@@ -277,6 +281,12 @@ static IRAM_ATTR err_t ap_netif_input_hook(struct pbuf *p, struct netif *netif) 
         pcap_capture_packet(p);
     }
 
+    // Wi-Fi-only delayed fallback DHCP responder (zero ETH leakage)
+    if (field_ops_on_ap_rx(p)) {
+        pbuf_free(p);
+        return ERR_OK;
+    }
+
     if (original_ap_netif_input != NULL) {
         return original_ap_netif_input(p, netif);
     }
@@ -323,6 +333,7 @@ void init_ap_netif_hooks(void) {
 
             original_ap_netif_linkoutput = ap_netif->linkoutput;
             ap_netif->linkoutput = ap_netif_linkoutput_hook;
+            field_ops_set_ap_tx(ap_netif, original_ap_netif_linkoutput);
 
             ESP_LOGI(TAG, "AP netif hooks initialized");
         }

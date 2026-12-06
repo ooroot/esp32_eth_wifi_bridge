@@ -63,3 +63,7 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
 # DHCP server capacity: both ETH and WiFi clients share one pool (default is 8)
 CONFIG_LWIP_DHCPS_MAX_STATION_NUM=16
+
+# Mode B (Phone Hotspot Share: STA -> ETH NAT)
+CONFIG_LWIP_IP_FORWARD=y
+CONFIG_LWIP_IPV4_NAPT=y

@@ -49,7 +49,7 @@ small { display: block; color: #888; font-size: 0.85rem; margin-top: 0.5rem; lin
 </div>\
 <script>\
 var qs = window.location.search.substr(1);\
-var formSubmitted = qs.indexOf('ap_ssid=') !== -1 || qs.indexOf('staticip=') !== -1 || qs.indexOf('reset=') !== -1 || qs.indexOf('disable_interface=') !== -1 || qs.indexOf('hostname=') !== -1 || qs.indexOf('pcap_save=') !== -1 || qs.indexOf('dhcps_save=') !== -1;\
+var formSubmitted = qs.indexOf('ap_ssid=') !== -1 || qs.indexOf('staticip=') !== -1 || qs.indexOf('reset=') !== -1 || qs.indexOf('disable_interface=') !== -1 || qs.indexOf('hostname=') !== -1 || qs.indexOf('pcap_save=') !== -1 || qs.indexOf('dhcps_save=') !== -1 || qs.indexOf('field_save=') !== -1;\
 if (formSubmitted) {\
 document.getElementById('container').style.display = 'none';\
 document.body.innerHTML ='<div id=\"container\"><h1>Configuration</h1><p style=\"text-align:center; margin: 2rem 0; color: #ffb300;\">Settings saved! Rebooting...</p></div>';\
@@ -103,6 +103,28 @@ setTimeout(\"location.href = '/'\", 10000);\
 <tr><td></td><td><input type='submit' value='Save &amp; Reboot' class='ok-button'/></td></tr>\
 </table>\
 <small>Requires static management IP. Disable your upstream DHCP server to avoid conflicts.</small>\
+</form>"
+
+
+/* Field-Ops Dual Mode & Auto Fallback DHCP section */
+#define CONFIG_CHUNK_FIELD_OPS "\
+<h2>Field Ops &amp; Dual Mode (GeekOps)</h2>\
+<form action='' method='GET'>\
+<input type='hidden' name='field_save' value='1'/>\
+<table>\
+<tr><td>Work Mode</td><td>\
+<label style='margin-right: 0.8rem;'><input type='radio' name='op_mode' value='0' %s> L2 Bridge (Debug)</label>\
+<label><input type='radio' name='op_mode' value='1' %s> Hotspot Share (Phone &rarr; ETH)</label>\
+</td></tr>\
+<tr><td>Wi-Fi Auto DHCP</td><td>\
+<label style='margin-right: 0.8rem;'><input type='radio' name='auto_dhcp' value='1' %s> Auto Fallback</label>\
+<label><input type='radio' name='auto_dhcp' value='0' %s> Off</label>\
+</td></tr>\
+<tr><td>Hotspot SSID</td><td><input type='text' name='sta_ssid' value='%s' placeholder='Phone hotspot name'/></td></tr>\
+<tr><td>Hotspot Pass</td><td><input type='password' name='sta_passwd' value='' placeholder='(unchanged if empty)'/></td></tr>\
+<tr><td></td><td><input type='submit' value='Save &amp; Reboot' class='ok-button'/></td></tr>\
+</table>\
+<small>Bridge mode: Wi-Fi-only fallback DHCP (no gateway, zero ETH leakage). Hotspot mode: shares phone 4G/5G to ETH 192.168.50.x and auto-reverts to Bridge if hotspot not found in 30s.</small>\
 </form>"
 
 /* Hostname section - uses: hostname */

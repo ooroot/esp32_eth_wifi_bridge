@@ -61,6 +61,10 @@
 #include "syslog_client.h"
 
 #include "power_cycle_reset.h"
+#include "field_ops.h"
+#if IP_NAPT
+#include "lwip/lwip_napt.h"
+#endif
 
 // Byte counting variables
 uint64_t sta_bytes_sent = 0;
@@ -222,6 +226,7 @@ static void eth_event_handler(void* arg, esp_event_base_t event_base,
     if (event_base == ETH_EVENT) {
         if (event_id == ETHERNET_EVENT_CONNECTED) {
             ESP_LOGI(TAG, "Ethernet link up");
+            field_ops_on_eth_link(true);
             // bridgeif_init() in lwIP hardcodes netif->hostname = "lwip"; override it here
             // after the bridge netif is fully initialized, before DHCP sends DISCOVER
             esp_netif_set_hostname(br_netif, hostname);
@@ -239,6 +244,7 @@ static void eth_event_handler(void* arg, esp_event_base_t event_base,
             }
         } else if (event_id == ETHERNET_EVENT_DISCONNECTED) {
             ESP_LOGI(TAG, "Ethernet link down");
+            field_ops_on_eth_link(false);
             ap_connect = false;
             xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
         } else if (event_id == ETHERNET_EVENT_START) {
@@ -249,6 +255,7 @@ static void eth_event_handler(void* arg, esp_event_base_t event_base,
         ESP_LOGI(TAG, "Bridge got ip:" IPSTR, IP2STR(&event->ip_info.ip));
         ap_connect = true;
         my_ip = event->ip_info.ip.addr;
+        field_ops_on_bridge_got_upstream_ip();
 
         init_byte_counter();
         syslog_notify_connected();
@@ -575,12 +582,198 @@ void bridge_init(const char* static_ip, const char* subnet_mask, const char* gat
     esp_eth_ioctl(eth_handle, ETH_CMD_S_PROMISCUOUS, &promiscuous);
     if (!ap_disabled) {
         ESP_ERROR_CHECK(esp_wifi_start());
+        esp_wifi_set_ps(WIFI_PS_NONE);
     } else {
         ESP_LOGI(TAG, "AP interface disabled at boot");
     }
 
     ESP_LOGI(TAG, "Ethernet-WiFi L2 Bridge initialized");
 }
+
+/* === Mode B: Phone Hotspot Sharing (Wi-Fi STA -> NAPT -> ETH DHCP Server) === */
+static volatile bool s_share_sta_got_ip = false;
+static esp_netif_t *s_share_sta_netif = NULL;
+
+static void share_watchdog_task(void *arg) {
+    vTaskDelay(pdMS_TO_TICKS(30000));
+    if (!s_share_sta_got_ip) {
+        ESP_LOGW(TAG, "Hotspot Share mode: failed to connect within 30s; reverting to L2 Bridge mode");
+        set_config_param_int("op_mode", 0);
+        vTaskDelay(pdMS_TO_TICKS(300));
+        esp_restart();
+    }
+    vTaskDelete(NULL);
+}
+
+static void share_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        esp_wifi_connect();
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        ap_connect = false;
+        ESP_LOGW(TAG, "Hotspot STA disconnected, retrying...");
+        esp_wifi_connect();
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        s_share_sta_got_ip = true;
+        ap_connect = true;
+        my_ip = event->ip_info.ip.addr;
+        ESP_LOGI(TAG, "Hotspot Share STA got IP: " IPSTR, IP2STR(&event->ip_info.ip));
+        mdns_responder_set_ip(event->ip_info.ip.addr);
+
+        // Propagate upstream DNS (or fallback 223.5.5.5) to ETH DHCP server
+        esp_netif_dns_info_t dns_info = {};
+        if (esp_netif_get_dns_info(s_share_sta_netif, ESP_NETIF_DNS_MAIN, &dns_info) != ESP_OK ||
+            dns_info.ip.u_addr.ip4.addr == 0) {
+            dns_info.ip.type = ESP_IPADDR_TYPE_V4;
+            dns_info.ip.u_addr.ip4.addr = esp_ip4addr_aton("223.5.5.5");
+        }
+        esp_netif_dhcps_stop(eth_port_netif);
+        esp_netif_set_dns_info(eth_port_netif, ESP_NETIF_DNS_MAIN, &dns_info);
+        esp_netif_dhcps_start(eth_port_netif);
+
+#if IP_NAPT
+        esp_netif_ip_info_t eth_ip;
+        if (esp_netif_get_ip_info(eth_port_netif, &eth_ip) == ESP_OK) {
+            ip_napt_enable(eth_ip.ip.addr, 1);
+            ESP_LOGI(TAG, "NAPT enabled on ETH subnet " IPSTR, IP2STR(&eth_ip.ip));
+        }
+#endif
+    } else if (event_base == ETH_EVENT && event_id == ETHERNET_EVENT_CONNECTED) {
+        eth_link_is_up = true;
+        ESP_LOGI(TAG, "Hotspot Share: ETH link up");
+    } else if (event_base == ETH_EVENT && event_id == ETHERNET_EVENT_DISCONNECTED) {
+        eth_link_is_up = false;
+        ESP_LOGI(TAG, "Hotspot Share: ETH link down");
+    }
+}
+
+static void share_mode_init(const char *ssid, const char *passwd) {
+    wifi_event_group = xEventGroupCreate();
+    esp_netif_init();
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    // --- Ethernet driver (same hardware as Mode A) ---
+#if defined(CONFIG_ETH_UPLINK_W5500)
+    gpio_install_isr_service(0);
+    spi_bus_config_t buscfg = {
+        .miso_io_num   = CONFIG_ETH_SPI_MISO_GPIO,
+        .mosi_io_num   = CONFIG_ETH_SPI_MOSI_GPIO,
+        .sclk_io_num   = CONFIG_ETH_SPI_SCLK_GPIO,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+    };
+    ESP_ERROR_CHECK(spi_bus_initialize(CONFIG_ETH_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO));
+    spi_device_interface_config_t devcfg = {
+        .command_bits = 16, .address_bits = 8, .mode = 0,
+        .spics_io_num = CONFIG_ETH_SPI_CS_GPIO, .queue_size = 4,
+        .clock_speed_hz = CONFIG_ETH_SPI_CLOCK_MHZ * 1000 * 1000,
+    };
+    eth_w5500_config_t w5500_config = ETH_W5500_DEFAULT_CONFIG(CONFIG_ETH_SPI_HOST, &devcfg);
+    w5500_config.int_gpio_num = CONFIG_ETH_SPI_INT_GPIO;
+#if CONFIG_ETH_SPI_INT_GPIO < 0
+    w5500_config.poll_period_ms = CONFIG_ETH_SPI_POLL_MS;
+#endif
+    w5500_spi_driver_config(&w5500_config.custom_spi_driver, &w5500_config);
+    eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();
+    mac_config.rx_task_prio = 19;
+    esp_eth_mac_t *mac = esp_eth_mac_new_w5500(&w5500_config, &mac_config);
+    eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
+    phy_config.reset_gpio_num = CONFIG_ETH_SPI_RST_GPIO;
+    esp_eth_phy_t *phy = esp_eth_phy_new_w5500(&phy_config);
+#elif defined(CONFIG_ETH_UPLINK_EMAC)
+#if CONFIG_ETH_PHY_POWER_GPIO >= 0
+    gpio_config_t phy_power_cfg = {
+        .pin_bit_mask = (1ULL << CONFIG_ETH_PHY_POWER_GPIO),
+        .mode = GPIO_MODE_OUTPUT,
+    };
+    gpio_config(&phy_power_cfg);
+    gpio_set_level(CONFIG_ETH_PHY_POWER_GPIO, 1);
+    vTaskDelay(pdMS_TO_TICKS(20));
+#endif
+    eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();
+    eth_esp32_emac_config_t emac_config = ETH_ESP32_EMAC_DEFAULT_CONFIG();
+    emac_config.smi_gpio.mdc_num = CONFIG_ETH_MDC_GPIO;
+    emac_config.smi_gpio.mdio_num = CONFIG_ETH_MDIO_GPIO;
+    esp_eth_mac_t *mac = esp_eth_mac_new_esp32(&emac_config, &mac_config);
+    eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
+    phy_config.phy_addr = CONFIG_ETH_PHY_ADDR;
+    phy_config.reset_gpio_num = -1;
+    esp_eth_phy_t *phy = esp_eth_phy_new_lan87xx(&phy_config);
+#endif
+    esp_eth_config_t eth_cfg = ETH_DEFAULT_CONFIG(mac, phy);
+    ESP_ERROR_CHECK(esp_eth_driver_install(&eth_cfg, &eth_handle));
+#if defined(CONFIG_ETH_UPLINK_W5500)
+    {
+        uint8_t w5500_mac[6];
+        ESP_ERROR_CHECK(esp_read_mac(w5500_mac, ESP_MAC_ETH));
+        ESP_ERROR_CHECK(esp_eth_ioctl(eth_handle, ETH_CMD_S_MAC_ADDR, w5500_mac));
+    }
+#endif
+
+    // --- ETH LAN netif with DHCP server (192.168.50.1/24) ---
+    esp_netif_inherent_config_t eth_lan_cfg = ESP_NETIF_INHERENT_DEFAULT_ETH();
+    eth_lan_cfg.flags = ESP_NETIF_DHCP_SERVER | ESP_NETIF_FLAG_AUTOUP;
+    eth_lan_cfg.if_key = "ETH_LAN";
+    eth_lan_cfg.if_desc = "eth0";
+    eth_lan_cfg.route_prio = 50;
+    esp_netif_ip_info_t eth_ip = {
+        .ip      = { .addr = esp_ip4addr_aton("192.168.50.1") },
+        .gw      = { .addr = esp_ip4addr_aton("192.168.50.1") },
+        .netmask = { .addr = esp_ip4addr_aton("255.255.255.0") },
+    };
+    eth_lan_cfg.ip_info = &eth_ip;
+    esp_netif_config_t netif_cfg = {
+        .base = &eth_lan_cfg,
+        .stack = ESP_NETIF_NETSTACK_DEFAULT_ETH,
+    };
+    eth_port_netif = esp_netif_new(&netif_cfg);
+    ESP_ERROR_CHECK(esp_netif_attach(eth_port_netif, esp_eth_new_netif_glue(eth_handle)));
+    br_netif = eth_port_netif;
+    my_ip = eth_ip.ip.addr;
+
+    esp_netif_dhcps_stop(eth_port_netif);
+    esp_netif_set_ip_info(eth_port_netif, &eth_ip);
+    dhcps_lease_t lease = {
+        .enable   = true,
+        .start_ip = { .addr = esp_ip4addr_aton("192.168.50.10") },
+        .end_ip   = { .addr = esp_ip4addr_aton("192.168.50.100") },
+    };
+    esp_netif_dhcps_option(eth_port_netif, ESP_NETIF_OP_SET,
+                           ESP_NETIF_REQUESTED_IP_ADDRESS, &lease, sizeof(lease));
+    esp_netif_dns_info_t def_dns = {};
+    def_dns.ip.type = ESP_IPADDR_TYPE_V4;
+    def_dns.ip.u_addr.ip4.addr = esp_ip4addr_aton("223.5.5.5");
+    esp_netif_set_dns_info(eth_port_netif, ESP_NETIF_DNS_MAIN, &def_dns);
+    esp_netif_dhcps_start(eth_port_netif);
+
+    // --- Wi-Fi STA connecting to phone hotspot ---
+    s_share_sta_netif = esp_netif_create_default_wifi_sta();
+    wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&wifi_cfg));
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+
+    wifi_config_t sta_cfg = {0};
+    strlcpy((char *)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid));
+    if (passwd && passwd[0]) {
+        strlcpy((char *)sta_cfg.sta.password, passwd, sizeof(sta_cfg.sta.password));
+    }
+    sta_cfg.sta.threshold.authmode = (passwd && strlen(passwd) >= 8) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &share_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &share_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, &share_event_handler, NULL));
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
+    ESP_ERROR_CHECK(esp_eth_start(eth_handle));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
+    mdns_responder_start(hostname, my_ip);
+    xTaskCreate(share_watchdog_task, "share_wd", 2048, NULL, 3, NULL);
+    ESP_LOGI(TAG, "Hotspot Share mode initialized (STA='%s' -> ETH 192.168.50.1/24, 30s auto-fallback)", ssid);
+}
+
 
 char* static_ip = NULL;
 char* subnet_mask = NULL;
@@ -728,8 +921,25 @@ void app_main(void)
         ESP_LOGI(TAG, "WiFi country code: %s", wifi_country_code);
     }
 
-    // Initialize bridge
-    bridge_init(static_ip, subnet_mask, gateway_addr, ap_mac, ap_ssid, ap_passwd);
+    // Load Field-Ops dual-mode & auto-fallback DHCP settings
+    {
+        int om = 0;
+        if (get_config_param_int("op_mode", &om) == ESP_OK) op_mode = (om == 1) ? 1 : 0;
+        int ad = 1;
+        if (get_config_param_int("auto_dhcp", &ad) == ESP_OK) auto_dhcp_enabled = (ad != 0);
+        get_config_param_str("sta_ssid", &sta_ssid);
+        if (!sta_ssid) sta_ssid = param_set_default("");
+        get_config_param_str("sta_passwd", &sta_passwd);
+        if (!sta_passwd) sta_passwd = param_set_default("");
+    }
+
+    if (op_mode == 1 && sta_ssid && sta_ssid[0] != '\0') {
+        share_mode_init(sta_ssid, sta_passwd);
+    } else {
+        op_mode = 0;
+        bridge_init(static_ip, subnet_mask, gateway_addr, ap_mac, ap_ssid, ap_passwd);
+        field_ops_start();
+    }
 
     // Apply TX power setting from NVS (must be after esp_wifi_start)
     int tx_power_dbm = DEFAULT_TX_POWER_DBM;
