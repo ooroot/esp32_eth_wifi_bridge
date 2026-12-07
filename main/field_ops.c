@@ -29,10 +29,10 @@ char *sta_ssid = NULL;
 char *sta_passwd = NULL;
 bool eth_link_is_up = false;
 
-// Fallback DHCP constants: server 192.168.1.254, client pool 192.168.1.240..253 (primary .253)
+// Fallback DHCP constants: server 10.254.254.254, client pool 10.254.254.240..253 (primary .253)
 static const uint8_t FB_SRV_IP[4]  = {10, 254, 254, 254};
 static const uint8_t FB_MASK[4]    = {255, 255, 255, 0};
-static const uint32_t FB_LEASE_SEC = 120; // Short 2-min lease for fast recovery when switching sites
+static const uint32_t FB_LEASE_SEC = 1800; // 30-min lease (T1=15m); upstream DHCP still overrides on reconnect
 
 static struct netif *s_ap_netif = NULL;
 static netif_linkoutput_fn s_ap_orig_tx = NULL;
@@ -95,11 +95,17 @@ static uint16_t udp_ipv4_checksum(const uint8_t src_ip[4], const uint8_t dst_ip[
     uint32_t sum = 0;
     sum += (uint32_t)((src_ip[0] << 8) | src_ip[1]) + (uint32_t)((src_ip[2] << 8) | src_ip[3]);
     sum += (uint32_t)((dst_ip[0] << 8) | dst_ip[1]) + (uint32_t)((dst_ip[2] << 8) | dst_ip[3]);
-    sum += 17;
+    sum += 17; // UDP protocol
     sum += udp_len;
-    for (int i = 0; i + 1 < udp_len; i += 2) sum += (uint32_t)((udp[i] << 8) | udp[i + 1]);
-    if (udp_len & 1) sum += (uint32_t)(udp[udp_len - 1] << 8);
-    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    for (int i = 0; i + 1 < udp_len; i += 2) {
+        sum += (uint32_t)((udp[i] << 8) | udp[i + 1]);
+    }
+    if (udp_len & 1) {
+        sum += (uint32_t)(udp[udp_len - 1] << 8);
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
     uint16_t res = (uint16_t)(~sum);
     return res == 0 ? 0xFFFF : res;
 }
@@ -128,6 +134,7 @@ typedef struct {
     uint32_t xid;
     uint16_t flags;
     uint8_t  chaddr[6];
+    uint8_t  ciaddr[4];
     uint8_t  yiaddr[4];
 } dhcp_tx_req_t;
 
@@ -203,6 +210,7 @@ static void send_wifi_dhcp_cb(void *arg) {
     d[7] = (uint8_t)(req->xid & 0xFF);
     d[10] = (uint8_t)(req->flags >> 8);
     d[11] = (uint8_t)(req->flags & 0xFF);
+    memcpy(d + 12, req->ciaddr, 4);  // ciaddr (RFC 2131 Table 3)
     memcpy(d + 16, req->yiaddr, 4);  // yiaddr
     memcpy(d + 20, FB_SRV_IP, 4);    // siaddr
     memcpy(d + 28, req->chaddr, 6);  // chaddr
@@ -218,7 +226,7 @@ static void send_wifi_dhcp_cb(void *arg) {
     // Option 54: Server Identifier
     opt[pos++] = 54; opt[pos++] = 4;
     memcpy(opt + pos, FB_SRV_IP, 4); pos += 4;
-    // Option 51: IP Address Lease Time (120s)
+    // Option 51: IP Address Lease Time (FB_LEASE_SEC)
     opt[pos++] = 51; opt[pos++] = 4;
     opt[pos++] = (uint8_t)(FB_LEASE_SEC >> 24);
     opt[pos++] = (uint8_t)(FB_LEASE_SEC >> 16);
@@ -230,6 +238,7 @@ static void send_wifi_dhcp_cb(void *arg) {
     // End
     opt[pos++] = 255;
 
+    // Compute valid RFC 768 UDP checksum (required by strict DHCP clients)
     uint16_t ucsum = udp_ipv4_checksum(ip + 12, ip + 16, udp, udp_len);
     udp[6] = (uint8_t)(ucsum >> 8);
     udp[7] = (uint8_t)(ucsum & 0xFF);
@@ -246,13 +255,16 @@ static void send_wifi_dhcp_cb(void *arg) {
 }
 
 static void queue_wifi_dhcp_reply(uint8_t msg_type, uint32_t xid, uint16_t flags,
-                                  const uint8_t chaddr[6], const uint8_t yiaddr[4]) {
+                                  const uint8_t chaddr[6], const uint8_t ciaddr[4],
+                                  const uint8_t yiaddr[4]) {
     dhcp_tx_req_t *req = (dhcp_tx_req_t *)malloc(sizeof(dhcp_tx_req_t));
     if (!req) return;
     req->msg_type = msg_type;
     req->xid = xid;
     req->flags = flags;
     memcpy(req->chaddr, chaddr, 6);
+    if (ciaddr) memcpy(req->ciaddr, ciaddr, 4);
+    else memset(req->ciaddr, 0, 4);
     memcpy(req->yiaddr, yiaddr, 4);
     if (tcpip_callback(send_wifi_dhcp_cb, req) != ERR_OK) {
         free(req);
@@ -373,6 +385,7 @@ bool field_ops_on_ap_rx(struct pbuf *p) {
 
     uint32_t xid = rd32(d + 4);
     uint16_t flags = rd16(d + 10);
+    const uint8_t *ciaddr = d + 12;
     const uint8_t *chaddr = d + 28;
 
     // Parse DHCP options
@@ -419,25 +432,32 @@ bool field_ops_on_ap_rx(struct pbuf *p) {
         s_pending[slot].flags = flags;
         memcpy(s_pending[slot].chaddr, chaddr, 6);
         pick_client_ip(chaddr, s_pending[slot].offer_ip);
+        // If this is a retry (>= 1.0s after first DISCOVER) and still no upstream DHCP, reply immediately
         if (!upstream_fresh && (now - s_pending[slot].discover_us) >= 1000000LL) {
             s_pending[slot].offered = true;
             s_fallback_dhcp_active = true;
-            queue_wifi_dhcp_reply(2, xid, flags, chaddr, s_pending[slot].offer_ip);
+            queue_wifi_dhcp_reply(2, xid, flags, chaddr, NULL, s_pending[slot].offer_ip);
         }
-        return false;
+        return false; // Always forward DISCOVER to ETH first so real router can reply
     }
 
     if (msg_type == 3) { // DHCPREQUEST
+        bool ciaddr_ours = (ciaddr[0] == 10 && ciaddr[1] == 254 && ciaddr[2] == 254 &&
+                            ciaddr[3] >= 240 && ciaddr[3] <= 253);
+        bool req_ip_ours = (has_req_ip &&
+                            req_ip[0] == 10 && req_ip[1] == 254 && req_ip[2] == 254 &&
+                            req_ip[3] >= 240 && req_ip[3] <= 253);
         bool targets_us = (has_srv_id && memcmp(srv_id, FB_SRV_IP, 4) == 0);
-        bool renew_our_ip = (!has_srv_id && !upstream_fresh && has_req_ip &&
-                             req_ip[0] == 10 && req_ip[1] == 254 && req_ip[2] == 254 &&
-                             req_ip[3] >= 240 && req_ip[3] <= 253);
+        // RFC 2131 §4.3.2: INIT-REBOOT uses Option 50 (req_ip); RENEWING/REBINDING uses header ciaddr
+        bool renew_our_ip = (!has_srv_id && !upstream_fresh && (req_ip_ours || ciaddr_ours));
         if (targets_us || renew_our_ip) {
             uint8_t ip_out[4];
-            if (has_req_ip) memcpy(ip_out, req_ip, 4);
+            if (req_ip_ours) memcpy(ip_out, req_ip, 4);
+            else if (ciaddr_ours) memcpy(ip_out, ciaddr, 4);
+            else if (has_req_ip) memcpy(ip_out, req_ip, 4);
             else pick_client_ip(chaddr, ip_out);
             s_fallback_dhcp_active = true;
-            queue_wifi_dhcp_reply(5, xid, flags, chaddr, ip_out);
+            queue_wifi_dhcp_reply(5, xid, flags, chaddr, ciaddr, ip_out);
             return true; // Consume locally; do not spam ETH with request for virtual server
         }
     }
@@ -452,7 +472,7 @@ static void field_ops_task(void *arg) {
         int64_t now = esp_timer_get_time();
         sub_tick++;
 
-        // 1. Snapshot 1-second wired-side stats
+        // 1. Snapshot 1-second wired-side stats every 4 ticks (1000ms)
         if (sub_tick >= 4) {
         sub_tick = 0;
         uint32_t b = s_cur_bcast; s_cur_bcast = 0;
@@ -510,7 +530,7 @@ static void field_ops_task(void *arg) {
                 s_pending[i].offered = true;
                 s_fallback_dhcp_active = true;
                 queue_wifi_dhcp_reply(2, s_pending[i].xid, s_pending[i].flags,
-                                      s_pending[i].chaddr, s_pending[i].offer_ip);
+                                      s_pending[i].chaddr, NULL, s_pending[i].offer_ip);
             } else if (age > 15000000LL) {
                 s_pending[i].active = false;
             }

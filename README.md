@@ -1,4 +1,4 @@
-# WT32-ETH01 极客运维双模固件 (`v3.2.0-geekops`)
+# WT32-ETH01 极客运维双模固件 (`v3.2.1-geekops`)
 
 基于 [martin-ger/esp32_eth_wifi_bridge](https://github.com/martin-ger/esp32_eth_wifi_bridge) (`v3.1.0`, ESP-IDF `v5.5.4`) 深度定制，专为**安防监控工地调试**与 **极客运维 (GeekOps)** 配套打造的 WT32-ETH01 双模固件。
 
@@ -9,7 +9,7 @@
 - **单向延迟兜底 DHCP（手机永远保持自动 DHCP）**：
   - **有线口零泄露**：兜底 DHCP 仅从 Wi-Fi 侧发出，绝不向 RJ45 网口发送 `DHCPOFFER`/`DHCPACK`，零风险污染客户内网或触发交换机 DHCP Snooping 封口。
   - **有真 DHCP 自动透传**：现场有路由器时自动拿真实网段 IP 与真实网关。
-  - **无 DHCP 防冲突兜底**：孤立 PoE 交换机或纯静态监控网下，1.6 秒无上游 DHCP 响应即自动仅向 Wi-Fi 侧下发冷门私网 `10.254.254.253/24`（短租约 120s、**无 Option 3 假网关**），**永不与现场 `192.168.x.x` 设备撞 IP**；网桥自身同步启用 `http://10.254.254.254`，插拔换网或真 DHCP 出现自动退回透传。
+  - **无 DHCP 防冲突兜底**：孤立 PoE 交换机或纯静态监控网下，1.6 秒无上游 DHCP 响应即自动仅向 Wi-Fi 侧下发冷门私网 `10.254.254.253/24`（租约 1800s / 支持 RFC 2131 无缝续租、**无 Option 3 假网关**），**永不与现场 `192.168.x.x` 设备撞 IP**；网桥自身同步启用 `http://10.254.254.254`，插拔换网或真 DHCP 出现自动退回透传。
 - **有线口真实广播/环路统计接口 (`GET /api/field`)**：实时输出有线口 `bcast_pps`、`mcast_pps`、`arp_pps`、`rx_pps`、`top_mac`、物理口速率/双工及 DHCP 模式。
 - **低抖动无线优化**：默认强制关闭 Wi-Fi 省电（`WIFI_PS_NONE`）。
 
