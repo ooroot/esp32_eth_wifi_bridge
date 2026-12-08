@@ -169,7 +169,60 @@ font-size: 0.8rem;\
 
 #define INDEX_CHUNK_STATUS_CLOSE "\
 </table>\
-</div>"
+</div>"#define INDEX_CHUNK_FIELD_LIVE "\
+<h2>Field Diagnostics <span style='font-size:0.75rem;color:#4caf50;font-weight:400;'>(Live)</span></h2>\
+<div id='stormBanner' style='display:none;background:rgba(211,47,47,0.22);border:1px solid #ff5252;color:#ff8a80;border-radius:10px;padding:0.7rem 0.9rem;margin-bottom:0.75rem;font-size:0.9rem;font-weight:600;'></div>\
+<div class='status-table' style='margin-top:0.5rem;'>\
+<table>\
+<tr><td>Link Speed:</td><td id='f_link'>-</td></tr>\
+<tr><td>Wired Traffic:</td><td id='f_pps'>-</td></tr>\
+<tr><td>Top Talker:</td><td id='f_top' style='font-family:monospace;font-size:0.85rem;'>-</td></tr>\
+<tr><td>Active Subnets:</td><td id='f_sub' style='font-family:monospace;font-size:0.85rem;'>Listening...</td></tr>\
+<tr><td>VLAN Tags:</td><td id='f_vlan'>Untagged</td></tr>\
+<tr><td>Switch (LLDP/CDP):</td><td id='f_nb' style='font-size:0.85rem;'>Waiting...</td></tr>\
+<tr><td>PCAP (:19000):</td><td id='f_pcap'>-</td></tr>\
+</table>\
+</div>\
+<script>\
+(function(){\
+var busy=false;\
+function poll(){\
+if(busy)return;busy=true;\
+fetch('/api/field',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){\
+var lk=document.getElementById('f_link');\
+if(lk)lk.innerHTML=d.eth_up?('<strong style="color:#4caf50;">'+d.eth_speed+'M '+(d.eth_duplex||'')+'</strong>'):'<strong style="color:#ff5252;">Disconnected</strong>';\
+var pps=document.getElementById('f_pps');\
+if(pps)pps.innerHTML=(d.storm?'<strong style="color:#ff5252;">':'')+'RX '+d.rx_pps+' &middot; Bcast '+d.bcast_pps+' &middot; Mcast '+d.mcast_pps+' &middot; ARP '+d.arp_pps+' pps'+(d.storm?'</strong>':'');\
+var top=document.getElementById('f_top');\
+if(top)top.textContent=(d.top_mac&&d.top_pps>0)?(d.top_mac+' ('+d.top_pps+' pps)'):'Idle';\
+var sb=document.getElementById('stormBanner');\
+if(sb){\
+if(d.storm){sb.style.display='block';sb.textContent='! Broadcast Storm / Loop Suspected: Bcast '+d.bcast_pps+' pps, ARP '+d.arp_pps+' pps'+(d.top_mac?' (Top: '+d.top_mac+')':'');}\
+else{sb.style.display='none';}\
+}\
+var sub=document.getElementById('f_sub');\
+if(sub){\
+if(d.subnets&&d.subnets.length>0){\
+sub.innerHTML=d.subnets.map(function(s){return s.cidr+' ('+s.hosts+(s.hosts===1?' host)':' hosts)');}).join('<br>');\
+}else{sub.textContent=d.eth_up?'Listening...':'No link';}\
+}\
+var vl=document.getElementById('f_vlan');\
+if(vl)vl.textContent=(d.vlans&&d.vlans.length>0)?('VLAN '+d.vlans.join(', ')):'Untagged';\
+var nb=document.getElementById('f_nb');\
+if(nb){\
+if(d.neighbor){\
+var n=d.neighbor;\
+var txt='['+n.proto+'] '+n.sys+(n.port?' / '+n.port:'')+(n.ip?' ('+n.ip+')':'');\
+nb.textContent=txt;\
+}else{nb.textContent=d.eth_up?'Waiting (30-60s)...':'No link';}\
+}\
+var pc=document.getElementById('f_pcap');\
+if(pc)pc.innerHTML=d.pcap_client?'<strong style="color:#ffb300;">Streaming</strong>':(d.pcap_on?'<strong style="color:#4caf50;">Standby</strong>':'Off');\
+}).catch(function(){}).finally(function(){busy=false;});\
+}\
+poll();setInterval(poll,1500);\
+})();\
+</script>"
 
 #define INDEX_CHUNK_BUTTONS "\
 <div class='button-container'>\

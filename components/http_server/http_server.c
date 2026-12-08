@@ -417,6 +417,11 @@ static esp_err_t stream_index_html(httpd_req_t *req, bool authenticated,
     /* Close status table */
     SEND_CHUNK(req, INDEX_CHUNK_STATUS_CLOSE, HTTPD_RESP_USE_STRLEN);
 
+    /* Live wired-side diagnostics card (Mode A) */
+    if (op_mode == 0) {
+        SEND_CHUNK(req, INDEX_CHUNK_FIELD_LIVE, HTTPD_RESP_USE_STRLEN);
+    }
+
     /* Navigation buttons + 1-tap mode switch */
     SEND_CHUNK(req, INDEX_CHUNK_BUTTONS, HTTPD_RESP_USE_STRLEN);
     if (authenticated || !password_protection_enabled) {
@@ -906,14 +911,21 @@ static esp_err_t api_field_get_handler(httpd_req_t *req)
                           : (st.fallback_dhcp_active ? "fallback"
                           : (st.upstream_dhcp_seen ? "upstream" : "idle"));
 
-    char json[512];
-    int n = snprintf(json, sizeof(json),
+    const size_t json_cap = 1536;
+    char *json = malloc(json_cap);
+    if (!json) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+        return ESP_ERR_NO_MEM;
+    }
+
+    int pos = snprintf(json, json_cap,
         "{\"ver\":\"%s\",\"mode\":\"%s\",\"eth_up\":%s,\"eth_speed\":%d,"
         "\"eth_duplex\":\"%s\",\"dhcp_mode\":\"%s\",\"fallback_active\":%s,"
         "\"ip\":\"%s\",\"bcast_pps\":%lu,\"mcast_pps\":%lu,\"arp_pps\":%lu,"
-        "\"rx_pps\":%lu,\"top_mac\":\"%s\",\"top_pps\":%lu,"
-        "\"sta_count\":%u,\"uptime\":%lu}",
-        app_desc ? app_desc->version : "3.1.0-geekops",
+        "\"rx_pps\":%lu,\"storm\":%s,\"top_mac\":\"%s\",\"top_pps\":%lu,"
+        "\"sta_count\":%u,\"uptime\":%lu,\"pcap_on\":%s,\"pcap_client\":%s,"
+        "\"subnets\":[",
+        app_desc ? app_desc->version : "3.2.4-geekops",
         op_mode == 1 ? "share" : "bridge",
         eth_link_is_up ? "true" : "false",
         eth_speed, eth_duplex, dhcp_mode,
@@ -921,12 +933,42 @@ static esp_err_t api_field_get_handler(httpd_req_t *req)
         ip_str,
         (unsigned long)st.bcast_pps, (unsigned long)st.mcast_pps,
         (unsigned long)st.arp_pps, (unsigned long)st.rx_pps,
+        st.storm_alert ? "true" : "false",
         top_mac_str, (unsigned long)st.top_pps,
-        (unsigned)connect_count, (unsigned long)get_uptime_seconds());
+        (unsigned)connect_count, (unsigned long)get_uptime_seconds(),
+        pcap_capture_enabled() ? "true" : "false",
+        pcap_client_connected() ? "true" : "false");
+
+    for (uint8_t i = 0; i < st.subnet_count && pos < (int)json_cap - 96; i++) {
+        pos += snprintf(json + pos, json_cap - pos,
+            "%s{\"cidr\":\"%u.%u.%u.0/24\",\"hosts\":%u,\"sample\":\"%u.%u.%u.%u\"}",
+            i > 0 ? "," : "",
+            st.subnets[i].prefix[0], st.subnets[i].prefix[1], st.subnets[i].prefix[2],
+            (unsigned)st.subnets[i].host_count,
+            st.subnets[i].sample_ip[0], st.subnets[i].sample_ip[1],
+            st.subnets[i].sample_ip[2], st.subnets[i].sample_ip[3]);
+    }
+
+    pos += snprintf(json + pos, json_cap - pos, "],\"vlans\":[");
+    for (uint8_t i = 0; i < st.vlan_count && pos < (int)json_cap - 32; i++) {
+        pos += snprintf(json + pos, json_cap - pos, "%s%u", i > 0 ? "," : "", (unsigned)st.vlans[i]);
+    }
+
+    if (st.neighbor.valid) {
+        pos += snprintf(json + pos, json_cap - pos,
+            "],\"neighbor\":{\"proto\":\"%s\",\"sys\":\"%s\",\"port\":\"%s\",\"ip\":\"%s\",\"age\":%lu}}",
+            st.neighbor.proto, st.neighbor.sys_name, st.neighbor.port_id,
+            st.neighbor.mgmt_ip, (unsigned long)st.neighbor.age_sec);
+    } else {
+        pos += snprintf(json + pos, json_cap - pos, "],\"neighbor\":null}");
+    }
+
+    if (pos >= (int)json_cap) pos = (int)json_cap - 1;
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    httpd_resp_send(req, json, n);
+    httpd_resp_send(req, json, pos);
+    free(json);
     return ESP_OK;
 }
 
