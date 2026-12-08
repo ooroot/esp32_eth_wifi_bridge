@@ -925,7 +925,7 @@ static esp_err_t api_field_get_handler(httpd_req_t *req)
         "\"rx_pps\":%lu,\"storm\":%s,\"top_mac\":\"%s\",\"top_pps\":%lu,"
         "\"sta_count\":%u,\"uptime\":%lu,\"pcap_on\":%s,\"pcap_client\":%s,"
         "\"subnets\":[",
-        app_desc ? app_desc->version : "3.2.4-geekops",
+        app_desc ? app_desc->version : "3.2.5-geekops",
         op_mode == 1 ? "share" : "bridge",
         eth_link_is_up ? "true" : "false",
         eth_speed, eth_duplex, dhcp_mode,

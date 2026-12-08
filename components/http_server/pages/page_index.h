@@ -169,7 +169,9 @@ font-size: 0.8rem;\
 
 #define INDEX_CHUNK_STATUS_CLOSE "\
 </table>\
-</div>"#define INDEX_CHUNK_FIELD_LIVE "\
+</div>"
+
+#define INDEX_CHUNK_FIELD_LIVE "\
 <h2>Field Diagnostics <span style='font-size:0.75rem;color:#4caf50;font-weight:400;'>(Live)</span></h2>\
 <div id='stormBanner' style='display:none;background:rgba(211,47,47,0.22);border:1px solid #ff5252;color:#ff8a80;border-radius:10px;padding:0.7rem 0.9rem;margin-bottom:0.75rem;font-size:0.9rem;font-weight:600;'></div>\
 <div class='status-table' style='margin-top:0.5rem;'>\
@@ -190,9 +192,9 @@ function poll(){\
 if(busy)return;busy=true;\
 fetch('/api/field',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){\
 var lk=document.getElementById('f_link');\
-if(lk)lk.innerHTML=d.eth_up?('<strong style="color:#4caf50;">'+d.eth_speed+'M '+(d.eth_duplex||'')+'</strong>'):'<strong style="color:#ff5252;">Disconnected</strong>';\
+if(lk)lk.innerHTML=d.eth_up?('<strong style=\"color:#4caf50;\">'+d.eth_speed+'M '+(d.eth_duplex||'')+'</strong>'):'<strong style=\"color:#ff5252;\">Disconnected</strong>';\
 var pps=document.getElementById('f_pps');\
-if(pps)pps.innerHTML=(d.storm?'<strong style="color:#ff5252;">':'')+'RX '+d.rx_pps+' &middot; Bcast '+d.bcast_pps+' &middot; Mcast '+d.mcast_pps+' &middot; ARP '+d.arp_pps+' pps'+(d.storm?'</strong>':'');\
+if(pps)pps.innerHTML=(d.storm?'<strong style=\"color:#ff5252;\">':'')+'RX '+d.rx_pps+' &middot; Bcast '+d.bcast_pps+' &middot; Mcast '+d.mcast_pps+' &middot; ARP '+d.arp_pps+' pps'+(d.storm?'</strong>':'');\
 var top=document.getElementById('f_top');\
 if(top)top.textContent=(d.top_mac&&d.top_pps>0)?(d.top_mac+' ('+d.top_pps+' pps)'):'Idle';\
 var sb=document.getElementById('stormBanner');\
@@ -217,7 +219,7 @@ nb.textContent=txt;\
 }else{nb.textContent=d.eth_up?'Waiting (30-60s)...':'No link';}\
 }\
 var pc=document.getElementById('f_pcap');\
-if(pc)pc.innerHTML=d.pcap_client?'<strong style="color:#ffb300;">Streaming</strong>':(d.pcap_on?'<strong style="color:#4caf50;">Standby</strong>':'Off');\
+if(pc)pc.innerHTML=d.pcap_client?'<strong style=\"color:#ffb300;\">Streaming</strong>':(d.pcap_on?'<strong style=\"color:#4caf50;\">Standby</strong>':'Off');\
 }).catch(function(){}).finally(function(){busy=false;});\
 }\
 poll();setInterval(poll,1500);\
