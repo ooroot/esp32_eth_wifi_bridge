@@ -31,7 +31,7 @@ static const char *TAG = "pcap_capture";
 #define PCAP_SNAPLEN_DEFAULT    64           // Default max packet capture size for ESP32-C3
 #else
 #define PCAP_RINGBUF_SIZE       (32 * 1024)  // 32KB ring buffer
-#define PCAP_SNAPLEN_DEFAULT    96           // Default max packet capture size
+#define PCAP_SNAPLEN_DEFAULT    512          // Default max packet capture size (covers DHCP/SADP/ONVIF)
 #endif
 #define PCAP_SNAPLEN_MAX        1600         // Maximum allowed snaplen (full Ethernet frame)
 #define PCAP_SEND_BUF_SIZE      1024         // TCP send buffer size
@@ -157,6 +157,14 @@ static void pcap_server_task(void *arg)
             continue;
         }
 
+        if (capture_mode == PCAP_MODE_OFF) {
+            ESP_LOGI(TAG, "PCAP disabled; rejecting connection from %s:%d",
+                     inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
+            close(client_socket);
+            client_socket = -1;
+            continue;
+        }
+
         ESP_LOGI(TAG, "Client connected from %s:%d",
                  inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
         client_connected = true;
@@ -178,7 +186,7 @@ static void pcap_server_task(void *arg)
         ESP_LOGI(TAG, "PCAP header sent, streaming packets...");
 
         // Stream packets while connected and capture enabled
-        while (client_connected) {
+        while (client_connected && capture_mode != PCAP_MODE_OFF) {
             // Read from ring buffer (blocking with timeout)
             size_t bytes_read = ringbuf_read(send_buf, PCAP_SEND_BUF_SIZE, pdMS_TO_TICKS(100));
             if (bytes_read == 0) {
@@ -246,7 +254,9 @@ static bool ensure_server_running(void)
 
 void pcap_init(void)
 {
-    ESP_LOGI(TAG, "PCAP capture available (server starts on demand)");
+    ESP_LOGI(TAG, "PCAP capture ready (on-demand standby on TCP port %d, snaplen=%d)",
+             PCAP_TCP_PORT, pcap_snaplen);
+    pcap_set_mode(PCAP_MODE_PROMISCUOUS);
 }
 
 IRAM_ATTR bool pcap_should_capture(bool is_acl_monitored, bool is_ap_interface)

@@ -34,6 +34,11 @@ input[type='checkbox']:focus, input[type='radio']:focus { outline: none; border-
 .ok-button { background: linear-gradient(135deg, #f7971e 0%, #ffd200 100%); color: #1a1510; box-shadow: 0 4px 15px rgba(247, 151, 30, 0.4); }\
 .red-button { background: linear-gradient(135deg, #e65100 0%, #bf360c 100%); color: #fff; box-shadow: 0 4px 15px rgba(230, 81, 0, 0.4); }\
 small { display: block; color: #888; font-size: 0.85rem; margin-top: 0.5rem; line-height: 1.4; }\
+details.adv-box { margin-top: 1.5rem; border: 1px solid rgba(255, 179, 0, 0.2); border-radius: 10px; padding: 0.75rem 1rem; background: rgba(25, 20, 12, 0.55); }\
+details.adv-box > summary { cursor: pointer; font-size: 1rem; font-weight: 500; color: #ffb300; list-style: none; display: flex; justify-content: space-between; align-items: center; }\
+details.adv-box > summary::-webkit-details-marker { display: none; }\
+details.adv-box > summary::after { content: '+'; font-size: 1.2rem; color: #ffb300; }\
+details.adv-box[open] > summary::after { content: '-'; }\
 @media (max-width: 600px) { body { padding: 0.5rem; } #container { padding: 1rem; } h1 { font-size: 1.25rem; } h2 { font-size: 1rem; } td:first-child { font-size: 0.8rem; width: 40%; } input[type='text'], input[type='password'], input[type='number'], select { font-size: 0.9rem; padding: 0.65rem; } select { padding-right: 1.75rem; } .ok-button, .red-button { font-size: 0.9rem; padding: 0.65rem 1.25rem; } }\
 </style>\
 <body>\
@@ -49,7 +54,7 @@ small { display: block; color: #888; font-size: 0.85rem; margin-top: 0.5rem; lin
 </div>\
 <script>\
 var qs = window.location.search.substr(1);\
-var formSubmitted = qs.indexOf('ap_ssid=') !== -1 || qs.indexOf('staticip=') !== -1 || qs.indexOf('reset=') !== -1 || qs.indexOf('disable_interface=') !== -1 || qs.indexOf('hostname=') !== -1 || qs.indexOf('pcap_save=') !== -1 || qs.indexOf('dhcps_save=') !== -1 || qs.indexOf('field_save=') !== -1;\
+var formSubmitted = qs.indexOf('ap_ssid=') !== -1 || qs.indexOf('reset=') !== -1 || qs.indexOf('disable_interface=') !== -1 || qs.indexOf('hostname=') !== -1 || qs.indexOf('pcap_save=') !== -1 || qs.indexOf('field_save=') !== -1;\
 if (formSubmitted) {\
 document.getElementById('container').style.display = 'none';\
 document.body.innerHTML ='<div id=\"container\"><h1>Configuration</h1><p style=\"text-align:center; margin: 2rem 0; color: #ffb300;\">Settings saved! Rebooting...</p></div>';\
@@ -57,56 +62,7 @@ setTimeout(\"location.href = '/'\", 10000);\
 }\
 </script>"
 
-/* AP Settings section - uses: ap_ssid, ap_channel, auth_sel0/1/2, ap_en_checked, open_checked, hidden_checked */
-#define CONFIG_CHUNK_AP "\
-<h2>Access Point Settings</h2>\
-<form action='' method='GET'>\
-<table>\
-<tr><td>SSID</td><td><input type='text' name='ap_ssid' value='%s' placeholder='Network name'/></td></tr>\
-<tr><td>Password</td><td><input type='text' id='ap_pw' name='ap_password' placeholder='unchanged' oninput=\"document.getElementById('ap_op').checked=false;\"/></td></tr>\
-<tr><td>Channel</td><td><input type='number' name='ap_channel' min='0' max='%d' value='%d' style='width:4em'/> <span style='color:#888;font-size:0.85rem;'>(0 = auto)</span></td></tr>\
-<tr><td>Country</td><td><input type='text' name='wifi_cc' maxlength='2' value='%s' style='width:4em'/> <span style='color:#888;font-size:0.85rem;'>ISO 3166 (e.g. US, DE, 01=world)</span></td></tr>\
-<tr><td>Security</td><td><select name='ap_auth'><option value='0' %s>WPA2/WPA3</option><option value='1' %s>WPA2 only</option><option value='2' %s>WPA3 only</option></select></td></tr>\
-<tr><td>Enabled</td><td><input type='checkbox' name='ap_enable' value='1' %s></td></tr>\
-<tr><td>Options</td><td><input type='checkbox' id='ap_op' name='ap_open' value='1' %s onchange=\"if(this.checked)document.getElementById('ap_pw').value='';\"> <span style='color:#888;font-size:0.85rem;'>Open (no password)</span> &nbsp; <input type='checkbox' name='ap_hidden' value='1' %s> <span style='color:#888;font-size:0.85rem;'>Hidden SSID</span></td></tr>\
-<tr><td></td><td><input type='submit' value='Save &amp; Reboot' class='ok-button'/></td></tr>\
-</table>\
-</form>"
-
-/* Management IP section - uses: static_ip, subnet_mask, gateway */
-#define CONFIG_CHUNK_MGMT_IP "\
-<h2>Management IP</h2>\
-<form action='' method='GET'>\
-<table>\
-<tr><td>Static IP</td><td><input type='text' name='staticip' value='%s' placeholder='192.168.4.1'/></td></tr>\
-<tr><td>Subnet Mask</td><td><input type='text' name='subnetmask' value='%s' placeholder='255.255.255.0'/></td></tr>\
-<tr><td>Gateway</td><td><input type='text' name='gateway' value='%s' placeholder='(optional)'/></td></tr>\
-<tr><td></td><td><input type='submit' value='Save &amp; Reboot' class='ok-button'/></td></tr>\
-</table>\
-<small>Management IP for accessing this web interface on the bridged network. Leave empty for DHCP.</small>\
-</form>"
-
-/* DHCP Server section - uses: dhcps_en_chk, dhcps_dis_chk, dhcps_start, dhcps_end, dhcps_lease, dhcps_dns */
-#define CONFIG_CHUNK_DHCPS "\
-<h2>DHCP Server</h2>\
-<form action='' method='GET'>\
-<input type='hidden' name='dhcps_save' value='1'/>\
-<table>\
-<tr><td>Service</td><td>\
-<label style='margin-right: 0.8rem;'><input type='radio' name='dhcps_enabled' value='1' %s> Enabled</label>\
-<label><input type='radio' name='dhcps_enabled' value='0' %s> Disabled</label>\
-</td></tr>\
-<tr><td>Pool Start</td><td><input type='text' name='dhcps_start' value='%s' placeholder='192.168.4.10'/></td></tr>\
-<tr><td>Pool End</td><td><input type='text' name='dhcps_end' value='%s' placeholder='192.168.4.110'/></td></tr>\
-<tr><td>Lease (min)</td><td><input type='number' name='dhcps_lease' value='%lu' min='1' max='14400' style='width:6em'/></td></tr>\
-<tr><td>DNS</td><td><input type='text' name='dhcps_dns' value='%s' placeholder='(use bridge IP)'/></td></tr>\
-<tr><td></td><td><input type='submit' value='Save &amp; Reboot' class='ok-button'/></td></tr>\
-</table>\
-<small>Requires static management IP. Disable your upstream DHCP server to avoid conflicts.</small>\
-</form>"
-
-
-/* Field-Ops Dual Mode & Auto Fallback DHCP section */
+/* Field-Ops Dual Mode & Auto Fallback DHCP section (Primary / Top) */
 #define CONFIG_CHUNK_FIELD_OPS "\
 <h2>Field Ops &amp; Dual Mode (GeekOps)</h2>\
 <form action='' method='GET'>\
@@ -124,58 +80,26 @@ setTimeout(\"location.href = '/'\", 10000);\
 <tr><td>Hotspot Pass</td><td><input type='password' name='sta_passwd' value='' placeholder='(unchanged if empty)'/></td></tr>\
 <tr><td></td><td><input type='submit' value='Save &amp; Reboot' class='ok-button'/></td></tr>\
 </table>\
-<small>Bridge mode: Wi-Fi-only fallback DHCP (no gateway, zero ETH leakage). Hotspot mode: shares phone 4G/5G to ETH 192.168.50.x and auto-reverts to Bridge if hotspot not found in 30s.</small>\
+<small>Bridge mode: Wi-Fi-only fallback DHCP (10.254.254.x, no gateway, zero ETH leakage). Hotspot mode: shares phone 4G/5G to ETH 192.168.50.x and auto-reverts to Bridge if hotspot not found in 30s.</small>\
 </form>"
 
-/* Hostname section - uses: hostname */
-#define CONFIG_CHUNK_HOSTNAME "\
-<h2>Hostname</h2>\
+/* AP Settings section - uses: ap_ssid, max_channel, ap_channel, wifi_cc, auth_sel0/1/2, ap_en_checked, open_checked, hidden_checked */
+#define CONFIG_CHUNK_AP "\
+<h2>Access Point Settings</h2>\
 <form action='' method='GET'>\
 <table>\
-<tr><td>Hostname</td><td><input type='text' name='hostname' value='%s' placeholder='%s'/></td></tr>\
+<tr><td>SSID</td><td><input type='text' name='ap_ssid' value='%s' placeholder='Network name'/></td></tr>\
+<tr><td>Password</td><td><input type='text' id='ap_pw' name='ap_password' placeholder='unchanged' oninput=\"document.getElementById('ap_op').checked=false;\"/></td></tr>\
+<tr><td>Channel</td><td><input type='number' name='ap_channel' min='0' max='%d' value='%d' style='width:4em'/> <span style='color:#888;font-size:0.85rem;'>(0 = auto)</span></td></tr>\
+<tr><td>Country</td><td><input type='text' name='wifi_cc' maxlength='2' value='%s' style='width:4em'/> <span style='color:#888;font-size:0.85rem;'>ISO 3166 (e.g. US, DE, 01=world)</span></td></tr>\
+<tr><td>Security</td><td><select name='ap_auth'><option value='0' %s>WPA2/WPA3</option><option value='1' %s>WPA2 only</option><option value='2' %s>WPA3 only</option></select></td></tr>\
+<tr><td>Enabled</td><td><input type='checkbox' name='ap_enable' value='1' %s></td></tr>\
+<tr><td>Options</td><td><input type='checkbox' id='ap_op' name='ap_open' value='1' %s onchange=\"if(this.checked)document.getElementById('ap_pw').value='';\"> <span style='color:#888;font-size:0.85rem;'>Open (no password)</span> &nbsp; <input type='checkbox' name='ap_hidden' value='1' %s> <span style='color:#888;font-size:0.85rem;'>Hidden SSID</span></td></tr>\
 <tr><td></td><td><input type='submit' value='Save &amp; Reboot' class='ok-button'/></td></tr>\
 </table>\
 </form>"
 
-/* PCAP Capture section - uses: pcap_off_chk, pcap_on_chk, pcap_snaplen, bridge_ip */
-#define CONFIG_CHUNK_PCAP "\
-<h2>Packet Capture (PCAP)</h2>\
-<form action='' method='GET'>\
-<input type='hidden' name='pcap_save' value='1'/>\
-<table>\
-<tr><td>Capture</td><td>\
-<label style='margin-right: 0.8rem;'><input type='radio' name='pcap_enabled' value='1' %s> Enabled</label>\
-<label><input type='radio' name='pcap_enabled' value='0' %s> Disabled</label>\
-</td></tr>\
-<tr><td>Snaplen</td><td><input type='number' name='pcap_snaplen' value='%d' min='64' max='1600' style='width: 100px;'/> bytes</td></tr>\
-<tr><td></td><td><input type='submit' value='Save' class='ok-button'/></td></tr>\
-</table>\
-<small style='font-family:monospace;'>use with: nc %s 19000 | wireshark -k -i -</small>\
-</form>"
-
-/* Remote Console section (SSH) - uses: rc_en_chk, rc_dis_chk, rc_color, rc_status, rc_kick, rc_port, rc_ap_chk, rc_eth_chk, rc_timeout, rc_fp */
-#define CONFIG_CHUNK_RC "\
-<h2>Remote Console</h2>\
-<form action='' method='GET'>\
-<input type='hidden' name='rc_save' value='1'/>\
-<table>\
-<tr><td>Service</td><td>\
-<label style='margin-right: 1rem;'><input type='radio' name='rc_enabled' value='1' %s> Enabled</label>\
-<label><input type='radio' name='rc_enabled' value='0' %s> Disabled</label>\
-</td></tr>\
-<tr><td>Status</td><td><strong style='color: %s;'>%s</strong>%s</td></tr>\
-<tr><td>Port</td><td><input type='number' name='rc_port' value='%d' min='1' max='65535' style='width: 100px;'/></td></tr>\
-<tr><td>Bind</td><td>\
-<label style='margin-right: 0.8rem;'><input type='checkbox' name='rc_bind_ap' value='1' %s> WiFi</label>\
-<label><input type='checkbox' name='rc_bind_eth' value='1' %s> ETH</label>\
-</td></tr>\
-<tr><td>Idle Timeout</td><td><input type='number' name='rc_timeout' value='%lu' min='0' max='86400' style='width: 100px;'/> sec (0 = no)</td></tr>\
-<tr><td>SSH Host Key</td><td><code style='font-size: 0.8rem; word-break: break-all;'>%s</code></td></tr>\
-<tr><td></td><td><input type='submit' value='Save' class='ok-button'/></td></tr>\
-</table>\
-</form>"
-
-/* Device management and footer */
+/* Device management section (OTA + Reboot) */
 #define CONFIG_CHUNK_TAIL "\
 <h2>Device Management</h2>\
 <div id='mainContent'>\
@@ -226,6 +150,7 @@ xhr.onload=function(){\
 try{var d=JSON.parse(xhr.responseText);\
 if(d.ok){\
 document.getElementById('mainContent').style.display='none';\
+var adv=document.getElementById('advBox');if(adv)adv.style.display='none';\
 document.getElementById('rebootScreen').style.display='block';\
 document.getElementById('rebootTitle').textContent='Firmware Updated';\
 document.getElementById('rebootMsg').textContent='The device is rebooting with new firmware.';\
@@ -240,7 +165,7 @@ xhr.onerror=function(){document.getElementById('otaStatus').innerHTML='<span sty
 xhr.send(f);\
 }\
 function factoryReset(){\
-if(!confirm('Factory reset will erase ALL settings and reboot:\\n\\n- WiFi AP returns to the default SSID/password\\n- Management IP reverts to DHCP (the device will likely get a new address)\\n- The web password is removed\\n\\nContinue?'))return;\
+if(!confirm('Factory reset will erase ALL settings and reboot:\\n\\n- WiFi AP returns to the default SSID/password\\n- Dual-mode & Hotspot settings reset to defaults\\n- The web password is removed\\n\\nContinue?'))return;\
 var st=document.getElementById('frStatus');st.textContent='Resetting...';\
 var xhr=new XMLHttpRequest();\
 xhr.open('POST','/api/factory-reset',true);\
@@ -248,20 +173,76 @@ xhr.onload=function(){\
 try{var d=JSON.parse(xhr.responseText);\
 if(d.ok){\
 document.getElementById('mainContent').style.display='none';\
-document.getElementById('dangerZone').style.display='none';\
+var adv=document.getElementById('advBox');if(adv)adv.style.display='none';\
 document.getElementById('rebootScreen').style.display='block';\
 document.getElementById('rebootTitle').textContent='Factory Reset Done';\
 document.getElementById('rebootMsg').textContent='All settings were erased and the device is rebooting.';\
-document.getElementById('rebootHint').textContent='Reconnect to the default WiFi AP, or find the device\\'s new DHCP address on your network.';\
+document.getElementById('rebootHint').textContent='Reconnect to the default WiFi AP (esp32-bridge).';\
 }else{st.innerHTML='<span style=\"color:#ff5252;\">'+d.msg+'</span>';}\
 }catch(e){st.innerHTML='<span style=\"color:#ff5252;\">Factory reset failed (HTTP '+xhr.status+')</span>';}\
 };\
 xhr.onerror=function(){st.innerHTML='<span style=\"color:#ff5252;\">Connection error</span>';};\
 xhr.send();\
 }\
-</script>\
-<div id='dangerZone' style='margin-top: 2rem; padding: 1rem; background: #fff3cd; border: 2px solid #ff9800; border-radius: 8px;'>\
-<h2 style='color: #ff6b00; margin-bottom: 0.5rem;'>Danger Zone</h2>\
+</script>"
+
+/* Collapsible Advanced & Diagnostics wrapper */
+#define CONFIG_CHUNK_ADV_START "\
+<details id='advBox' class='adv-box'>\
+<summary>Advanced &amp; Diagnostics (PCAP / SSH / Reset)</summary>"
+
+/* PCAP Capture section - uses: pcap_on_chk, pcap_off_chk, pcap_snaplen, bridge_ip */
+#define CONFIG_CHUNK_PCAP "\
+<h2>Packet Capture (PCAP)</h2>\
+<form action='' method='GET'>\
+<input type='hidden' name='pcap_save' value='1'/>\
+<table>\
+<tr><td>Capture</td><td>\
+<label style='margin-right: 0.8rem;'><input type='radio' name='pcap_enabled' value='1' %s> Enabled</label>\
+<label><input type='radio' name='pcap_enabled' value='0' %s> Disabled</label>\
+</td></tr>\
+<tr><td>Snaplen</td><td><input type='number' name='pcap_snaplen' value='%d' min='64' max='1600' style='width: 100px;'/> bytes</td></tr>\
+<tr><td></td><td><input type='submit' value='Save' class='ok-button'/></td></tr>\
+</table>\
+<small style='font-family:monospace;'>use with: nc %s 19000 | wireshark -k -i -</small>\
+</form>"
+
+/* Remote Console section (SSH) - uses: rc_en_chk, rc_dis_chk, rc_color, rc_status, rc_kick, rc_port, rc_ap_chk, rc_eth_chk, rc_timeout, rc_fp */
+#define CONFIG_CHUNK_RC "\
+<h2>Remote Console</h2>\
+<form action='' method='GET'>\
+<input type='hidden' name='rc_save' value='1'/>\
+<table>\
+<tr><td>Service</td><td>\
+<label style='margin-right: 1rem;'><input type='radio' name='rc_enabled' value='1' %s> Enabled</label>\
+<label><input type='radio' name='rc_enabled' value='0' %s> Disabled</label>\
+</td></tr>\
+<tr><td>Status</td><td><strong style='color: %s;'>%s</strong>%s</td></tr>\
+<tr><td>Port</td><td><input type='number' name='rc_port' value='%d' min='1' max='65535' style='width: 100px;'/></td></tr>\
+<tr><td>Bind</td><td>\
+<label style='margin-right: 0.8rem;'><input type='checkbox' name='rc_bind_ap' value='1' %s> WiFi</label>\
+<label><input type='checkbox' name='rc_bind_eth' value='1' %s> ETH</label>\
+</td></tr>\
+<tr><td>Idle Timeout</td><td><input type='number' name='rc_timeout' value='%lu' min='0' max='86400' style='width: 100px;'/> sec (0 = no)</td></tr>\
+<tr><td>SSH Host Key</td><td><code style='font-size: 0.8rem; word-break: break-all;'>%s</code></td></tr>\
+<tr><td></td><td><input type='submit' value='Save' class='ok-button'/></td></tr>\
+</table>\
+</form>"
+
+/* Hostname section - uses: hostname, hostname */
+#define CONFIG_CHUNK_HOSTNAME "\
+<h2>Hostname</h2>\
+<form action='' method='GET'>\
+<table>\
+<tr><td>Hostname</td><td><input type='text' name='hostname' value='%s' placeholder='%s'/></td></tr>\
+<tr><td></td><td><input type='submit' value='Save &amp; Reboot' class='ok-button'/></td></tr>\
+</table>\
+</form>"
+
+/* Danger Zone (inside Advanced collapsible box) */
+#define CONFIG_CHUNK_DANGER "\
+<div id='dangerZone' style='margin-top: 1.5rem; padding: 1rem; background: #fff3cd; border: 2px solid #ff9800; border-radius: 8px;'>\
+<h2 style='color: #ff6b00; margin-top: 0; margin-bottom: 0.5rem;'>Danger Zone</h2>\
 <p style='margin-bottom: 1rem; color: #666; font-size: 0.9rem;'>This will disable the web interface completely. You can only re-enable it via the console using the 'web_ui enable' command.</p>\
 <form action='' method='GET'>\
 <table>\
@@ -269,17 +250,21 @@ xhr.send();\
 <td><input type='submit' name='disable_interface' value='Disable' class='red-button' onclick='return confirm(\"Are you sure? The web interface will be disabled and can only be re-enabled via the console.\");'/></td></tr>\
 </table>\
 </form>\
-<p style='margin: 1rem 0; color: #666; font-size: 0.9rem;'>Factory reset erases all settings (AP, management IP, password, services) and reboots with defaults.</p>\
+<p style='margin: 1rem 0; color: #666; font-size: 0.9rem;'>Factory reset erases all settings (AP, dual-mode, password, services) and reboots with defaults.</p>\
 <table>\
 <tr><td style='color: #d32f2f; font-weight: bold;'>Factory Reset</td>\
 <td><button type='button' onclick='factoryReset()' class='red-button'>Factory Reset</button>\
 <div id='frStatus' style='margin-top:0.5rem;font-size:0.9rem;'></div></td></tr>\
 </table>\
-</div>\
+</div>"
+
+#define CONFIG_CHUNK_ADV_END "</details>"
+
+/* Footer */
+#define CONFIG_CHUNK_FOOTER "\
 <div style='margin-top: 2rem; text-align: center;'>\
 <a href='/' style='padding: 0.75rem 2rem; background: linear-gradient(135deg, #f7971e 0%, #ffd200 100%); color: #1a1510; border: none; border-radius: 8px; text-decoration: none; font-size: 0.95rem; font-weight: 600;'>Home</a>\
 </div>\
 </div>\
 </body>\
 </html>"
-

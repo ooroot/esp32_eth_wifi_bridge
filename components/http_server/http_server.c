@@ -979,7 +979,6 @@ static esp_err_t config_get_handler(httpd_req_t *req)
             ESP_LOGI(TAG, "Found URL query => %s", buf);
             char param1[64];
             char param2[64];
-            char param3[64];
             char param5[64];
             char reset_param[16];
 
@@ -1082,26 +1081,6 @@ static esp_err_t config_get_handler(httpd_req_t *req)
                 }
             }
 
-            /* Handle management IP (static IP) settings */
-            if (httpd_query_key_value(buf, "staticip", param1, sizeof(param1)) == ESP_OK) {
-                ESP_LOGI(TAG, "Found URL query parameter => staticip=%s", param1);
-                preprocess_string(param1);
-                if (httpd_query_key_value(buf, "subnetmask", param2, sizeof(param2)) == ESP_OK) {
-                    preprocess_string(param2);
-                    if (httpd_query_key_value(buf, "gateway", param3, sizeof(param3)) == ESP_OK) {
-                        preprocess_string(param3);
-                        int argc = 4;
-                        char* argv[4];
-                        argv[0] = "set_mgmt_ip";
-                        argv[1] = param1;
-                        argv[2] = param2;
-                        argv[3] = param3;
-                        set_mgmt_ip(argc, argv);
-                        esp_timer_start_once(restart_timer, 500000);
-                    }
-                }
-            }
-
             /* Handle hostname setting */
             if (httpd_query_key_value(buf, "hostname", param1, sizeof(param1)) == ESP_OK) {
                 preprocess_string(param1);
@@ -1186,50 +1165,6 @@ static esp_err_t config_get_handler(httpd_req_t *req)
                 return ESP_OK;
             }
 
-            /* Handle DHCP server settings */
-            if (httpd_query_key_value(buf, "dhcps_save", param1, sizeof(param1)) == ESP_OK) {
-                if (httpd_query_key_value(buf, "dhcps_enabled", param1, sizeof(param1)) == ESP_OK) {
-                    int en = atoi(param1);
-                    if (en && !(static_ip && strlen(static_ip) > 0)) {
-                        en = 0;
-                        ESP_LOGW(TAG, "DHCP server requires static IP; ignoring enable request");
-                    }
-                    set_config_param_int("dhcps_enabled", en);
-                    dhcps_enabled = (en != 0);
-                }
-                if (httpd_query_key_value(buf, "dhcps_start", param1, sizeof(param1)) == ESP_OK) {
-                    preprocess_string(param1);
-                    set_config_param_str("dhcps_start_ip", param1);
-                    free(dhcps_start_ip);
-                    dhcps_start_ip = strdup(param1);
-                }
-                if (httpd_query_key_value(buf, "dhcps_end", param1, sizeof(param1)) == ESP_OK) {
-                    preprocess_string(param1);
-                    set_config_param_str("dhcps_end_ip", param1);
-                    free(dhcps_end_ip);
-                    dhcps_end_ip = strdup(param1);
-                }
-                if (httpd_query_key_value(buf, "dhcps_lease", param1, sizeof(param1)) == ESP_OK) {
-                    int lease = atoi(param1);
-                    if (lease >= 1 && lease <= 14400) {
-                        set_config_param_int("dhcps_lease", lease);
-                        dhcps_lease_min = (uint32_t)lease;
-                    }
-                }
-                if (httpd_query_key_value(buf, "dhcps_dns", param1, sizeof(param1)) == ESP_OK) {
-                    preprocess_string(param1);
-                    set_config_param_str("dhcps_dns", param1);
-                    free(dhcps_dns_ip);
-                    dhcps_dns_ip = strdup(param1);
-                }
-                ESP_LOGI(TAG, "DHCP server settings saved via web");
-                esp_timer_start_once(restart_timer, 500000);
-                free(buf);
-                httpd_resp_set_status(req, "303 See Other");
-                httpd_resp_set_hdr(req, "Location", "/config");
-                httpd_resp_send(req, NULL, 0);
-                return ESP_OK;
-            }
             /* Handle Field-Ops Dual Mode & Auto Fallback DHCP settings */
             if (httpd_query_key_value(buf, "field_save", param1, sizeof(param1)) == ESP_OK) {
                 if (httpd_query_key_value(buf, "auto_dhcp", param1, sizeof(param1)) == ESP_OK) {
@@ -1344,7 +1279,20 @@ static esp_err_t config_get_handler(httpd_req_t *req)
     /* Chunk 3: JavaScript */
     SEND_CHUNK(req, CONFIG_CHUNK_SCRIPT, HTTPD_RESP_USE_STRLEN);
 
-    /* Chunk 4: AP Settings */
+    /* Chunk 4: Field Ops Dual Mode & Auto Fallback DHCP (Top / Primary) */
+    {
+        char safe_sta_ssid[128] = "";
+        if (sta_ssid && sta_ssid[0]) html_escape_to(safe_sta_ssid, sizeof(safe_sta_ssid), sta_ssid);
+        snprintf(section, sizeof(section), CONFIG_CHUNK_FIELD_OPS,
+            op_mode == 0 ? "checked" : "",
+            op_mode == 1 ? "checked" : "",
+            auto_dhcp_enabled ? "checked" : "",
+            auto_dhcp_enabled ? "" : "checked",
+            safe_sta_ssid);
+        SEND_CHUNK(req, section, HTTPD_RESP_USE_STRLEN);
+    }
+
+    /* Chunk 5: AP Settings */
     wifi_country_t _ci;
     int max_channel = 13;
     if (esp_wifi_get_country(&_ci) == ESP_OK) {
@@ -1359,55 +1307,29 @@ static esp_err_t config_get_handler(httpd_req_t *req)
         ap_en_checked, ap_open_checked, ap_hidden_checked);
     SEND_CHUNK(req, section, HTTPD_RESP_USE_STRLEN);
 
-    /* Chunk 5: Management IP Settings */
-    snprintf(section, sizeof(section), CONFIG_CHUNK_MGMT_IP,
-        static_ip, subnet_mask, gateway_addr);
-    SEND_CHUNK(req, section, HTTPD_RESP_USE_STRLEN);
+    /* Chunk 6: Device management (OTA + Reboot) */
+    SEND_CHUNK(req, CONFIG_CHUNK_TAIL, HTTPD_RESP_USE_STRLEN);
 
-    /* Chunk 5b: DHCP Server Settings */
     {
-        const char *dhcps_en_chk  = dhcps_enabled ? "checked" : "";
-        const char *dhcps_dis_chk = dhcps_enabled ? "" : "checked";
-        snprintf(section, sizeof(section), CONFIG_CHUNK_DHCPS,
-            dhcps_en_chk, dhcps_dis_chk,
-            (dhcps_start_ip && dhcps_start_ip[0]) ? dhcps_start_ip : "",
-            (dhcps_end_ip   && dhcps_end_ip[0])   ? dhcps_end_ip   : "",
-            (unsigned long)dhcps_lease_min,
-            (dhcps_dns_ip   && dhcps_dns_ip[0])   ? dhcps_dns_ip   : "");
+        const esp_partition_t *running = esp_ota_get_running_partition();
+        const esp_app_desc_t *app_desc = esp_app_get_description();
+        snprintf(section, sizeof(section),
+            "<table>"
+            "<tr><td>Running</td><td>%s</td></tr>"
+            "<tr><td>Version</td><td>%s</td></tr>"
+            "<tr><td>Built</td><td>%s %s</td></tr>"
+            "</table>",
+            running ? running->label : "unknown",
+            app_desc ? app_desc->version : "unknown",
+            app_desc ? app_desc->date : "", app_desc ? app_desc->time : "");
         SEND_CHUNK(req, section, HTTPD_RESP_USE_STRLEN);
     }
 
+    SEND_CHUNK(req, CONFIG_CHUNK_TAIL2, HTTPD_RESP_USE_STRLEN);
 
-    /* Chunk 5c: Field Ops Dual Mode & Auto Fallback DHCP */
-    {
-        char safe_sta_ssid[128] = "";
-        if (sta_ssid && sta_ssid[0]) html_escape_to(safe_sta_ssid, sizeof(safe_sta_ssid), sta_ssid);
-        snprintf(section, sizeof(section), CONFIG_CHUNK_FIELD_OPS,
-            op_mode == 0 ? "checked" : "",
-            op_mode == 1 ? "checked" : "",
-            auto_dhcp_enabled ? "checked" : "",
-            auto_dhcp_enabled ? "" : "checked",
-            safe_sta_ssid);
-        SEND_CHUNK(req, section, HTTPD_RESP_USE_STRLEN);
-    }
+    /* Chunk 7: Collapsible Advanced & Diagnostics (PCAP, SSH, Hostname, Danger Zone) */
+    SEND_CHUNK(req, CONFIG_CHUNK_ADV_START, HTTPD_RESP_USE_STRLEN);
 
-    /* Chunk 6: Hostname */
-    snprintf(section, sizeof(section), CONFIG_CHUNK_HOSTNAME,
-        hostname, hostname);
-    SEND_CHUNK(req, section, HTTPD_RESP_USE_STRLEN);
-
-    /* Chunk 7: Remote Console */
-    char rc_fp[64];
-    remote_console_get_hostkey_fingerprint(rc_fp, sizeof(rc_fp));
-    snprintf(section, sizeof(section), CONFIG_CHUNK_RC,
-        rc_enabled_checked, rc_disabled_checked,
-        rc_status_color, rc_status_text, rc_kick_section,
-        rc_config.port,
-        rc_ap_chk, rc_eth_chk,
-        (unsigned long)rc_config.idle_timeout_sec, rc_fp);
-    SEND_CHUNK(req, section, HTTPD_RESP_USE_STRLEN);
-
-    /* Chunk 7b: PCAP Capture */
     {
         pcap_capture_mode_t pcap_mode = pcap_get_mode();
         const char *pcap_on_chk = (pcap_mode != PCAP_MODE_OFF) ? "checked" : "";
@@ -1432,27 +1354,25 @@ static esp_err_t config_get_handler(httpd_req_t *req)
         SEND_CHUNK(req, section, HTTPD_RESP_USE_STRLEN);
     }
 
-    /* Chunk 8: Device management heading */
-    SEND_CHUNK(req, CONFIG_CHUNK_TAIL, HTTPD_RESP_USE_STRLEN);
+    char rc_fp[64];
+    remote_console_get_hostkey_fingerprint(rc_fp, sizeof(rc_fp));
+    snprintf(section, sizeof(section), CONFIG_CHUNK_RC,
+        rc_enabled_checked, rc_disabled_checked,
+        rc_status_color, rc_status_text, rc_kick_section,
+        rc_config.port,
+        rc_ap_chk, rc_eth_chk,
+        (unsigned long)rc_config.idle_timeout_sec, rc_fp);
+    SEND_CHUNK(req, section, HTTPD_RESP_USE_STRLEN);
 
-    /* Chunk 8a: Dynamic OTA info (running partition, version) */
-    {
-        const esp_partition_t *running = esp_ota_get_running_partition();
-        const esp_app_desc_t *app_desc = esp_app_get_description();
-        snprintf(section, sizeof(section),
-            "<table>"
-            "<tr><td>Running</td><td>%s</td></tr>"
-            "<tr><td>Version</td><td>%s</td></tr>"
-            "<tr><td>Built</td><td>%s %s</td></tr>"
-            "</table>",
-            running ? running->label : "unknown",
-            app_desc ? app_desc->version : "unknown",
-            app_desc ? app_desc->date : "", app_desc ? app_desc->time : "");
-        SEND_CHUNK(req, section, HTTPD_RESP_USE_STRLEN);
-    }
+    snprintf(section, sizeof(section), CONFIG_CHUNK_HOSTNAME,
+        hostname, hostname);
+    SEND_CHUNK(req, section, HTTPD_RESP_USE_STRLEN);
 
-    /* Chunk 8b: OTA upload form, reboot, and footer */
-    SEND_CHUNK(req, CONFIG_CHUNK_TAIL2, HTTPD_RESP_USE_STRLEN);
+    SEND_CHUNK(req, CONFIG_CHUNK_DANGER, HTTPD_RESP_USE_STRLEN);
+    SEND_CHUNK(req, CONFIG_CHUNK_ADV_END, HTTPD_RESP_USE_STRLEN);
+
+    /* Chunk 8: Footer */
+    SEND_CHUNK(req, CONFIG_CHUNK_FOOTER, HTTPD_RESP_USE_STRLEN);
 
     /* End chunked response */
     SEND_CHUNK(req, NULL, 0);
