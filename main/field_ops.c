@@ -99,7 +99,10 @@ static subnet_entry_t   s_subnets[FIELD_MAX_SUBNETS];
 static vlan_entry_t     s_vlans[FIELD_MAX_VLANS];
 static neighbor_cache_t s_neighbor;
 
+static uint8_t s_storm_streak = 0;
+
 static void clear_passive_caches(void) {
+    s_storm_streak = 0;
     memset(s_subnets, 0, sizeof(s_subnets));
     memset(s_vlans, 0, sizeof(s_vlans));
     memset(&s_neighbor, 0, sizeof(s_neighbor));
@@ -731,7 +734,12 @@ static void field_ops_task(void *arg) {
         s_last_stats.rx_pps = r;
         memcpy(s_last_stats.top_mac, best_mac, 6);
         s_last_stats.top_pps = best_cnt;
-        s_last_stats.storm_alert = (b >= 300 || a >= 150);
+        if (b >= 400 || a >= 250) {
+            if (s_storm_streak < 10) s_storm_streak++;
+        } else {
+            s_storm_streak = 0;
+        }
+        s_last_stats.storm_alert = (s_storm_streak >= 3);
         s_last_stats.upstream_dhcp_seen = (s_upstream_dhcp_us > 0 && (now - s_upstream_dhcp_us) < 60000000LL) || s_br_has_upstream_ip;
         s_last_stats.fallback_dhcp_active = s_fallback_dhcp_active;
         s_last_stats.fallback_br_ip_active = s_fallback_br_ip_active;

@@ -167,13 +167,13 @@ static void pcap_server_task(void *arg)
 
         ESP_LOGI(TAG, "Client connected from %s:%d",
                  inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
-        client_connected = true;
 
-        // Allocate ring buffer for this capture session
+        // Allocate ring buffer BEFORE marking client_connected to avoid RX race
         if (!ringbuf_alloc(PCAP_RINGBUF_SIZE)) {
             ESP_LOGE(TAG, "Failed to allocate capture buffer");
             goto client_disconnect;
         }
+        client_connected = true;
 
         // Send PCAP global header
         pcap_global_header_t global_hdr;
@@ -279,9 +279,40 @@ IRAM_ATTR bool pcap_should_capture(bool is_acl_monitored, bool is_ap_interface)
     return false;
 }
 
+// Skip our own PCAP TCP stream (port 19000) to prevent self-feedback storm over Wi-Fi AP
+static bool is_pcap_self_traffic(const struct pbuf *p)
+{
+    if (p->tot_len < 14 + 20 + 4) return false;
+    uint8_t hdr[64];
+    const uint8_t *b;
+    uint16_t avail = p->len;
+    if (avail >= 58) {
+        b = (const uint8_t *)p->payload;
+    } else {
+        uint16_t cp = p->tot_len < sizeof(hdr) ? p->tot_len : sizeof(hdr);
+        pbuf_copy_partial(p, hdr, cp, 0);
+        b = hdr;
+        avail = cp;
+    }
+
+    uint16_t off = 12;
+    uint16_t etype = (uint16_t)((b[off] << 8) | b[off + 1]);
+    off += 2;
+    while ((etype == 0x8100 || etype == 0x88A8) && avail >= off + 4) {
+        etype = (uint16_t)((b[off + 2] << 8) | b[off + 3]);
+        off += 4;
+    }
+    if (etype != 0x0800 || avail < off + 20) return false;
+    uint8_t ihl = (uint8_t)((b[off] & 0x0F) * 4);
+    if (ihl < 20 || b[off + 9] != 6 || avail < off + ihl + 4) return false; // TCP only
+    uint16_t sport = (uint16_t)((b[off + ihl] << 8) | b[off + ihl + 1]);
+    uint16_t dport = (uint16_t)((b[off + ihl + 2] << 8) | b[off + ihl + 3]);
+    return (sport == PCAP_TCP_PORT || dport == PCAP_TCP_PORT);
+}
+
 void pcap_capture_packet(struct pbuf *p)
 {
-    if (p == NULL || !client_connected) {
+    if (p == NULL || !client_connected || is_pcap_self_traffic(p)) {
         return;
     }
 

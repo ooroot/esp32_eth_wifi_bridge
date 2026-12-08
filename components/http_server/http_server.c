@@ -279,25 +279,24 @@ static esp_err_t stream_index_html(httpd_req_t *req, bool authenticated,
     /* --- Begin chunked response --- */
     SEND_CHUNK(req, INDEX_CHUNK_HEAD, HTTPD_RESP_USE_STRLEN);
 
-    /* Stream logout button if authenticated */
-    if (authenticated) {
+    /* Stream compact logout button in topbar if authenticated */
+    if (authenticated && password_protection_enabled) {
         SEND_CHUNK(req,
-            "<div style='text-align: right; margin-bottom: 0.5rem;'>"
-            "<a href='/?logout=1' style='padding: 0.4rem 1rem; background: rgba(255,82,82,0.15); color: #ff5252; border: 1px solid #ff5252; border-radius: 6px; text-decoration: none; font-size: 0.85rem; font-weight: 500;'>Logout</a>"
-            "</div>", HTTPD_RESP_USE_STRLEN);
+            "<a href='/?logout=1' class='pill-btn pill-red' data-i18n='logout'>Logout</a>",
+            HTTPD_RESP_USE_STRLEN);
     }
 
     /* Open status table */
     SEND_CHUNK(req, INDEX_CHUNK_STATUS_OPEN, HTTPD_RESP_USE_STRLEN);
 
-    /* Stream ETH link status (physical RJ45 link, not fallback IP state) */
+    /* Stream ETH link status (physical RJ45 link) */
     if (eth_link_is_up) {
         SEND_CHUNK(req,
-            "<tr><td>ETH Link:</td><td><strong style='color:#4caf50;'>Connected</strong></td></tr>",
+            "<tr><td data-i18n='eth_link'>ETH Link</td><td id='s_eth'><strong style='color:#4caf50;'>Connected</strong></td></tr>",
             HTTPD_RESP_USE_STRLEN);
     } else {
         SEND_CHUNK(req,
-            "<tr><td>ETH Link:</td><td><strong style='color:#ff5252;'>Disconnected</strong></td></tr>",
+            "<tr><td data-i18n='eth_link'>ETH Link</td><td id='s_eth'><strong style='color:#ff5252;'>Disconnected</strong></td></tr>",
             HTTPD_RESP_USE_STRLEN);
     }
 
@@ -305,88 +304,36 @@ static esp_err_t stream_index_html(httpd_req_t *req, bool authenticated,
     if (br_netif) {
         esp_netif_ip_info_t ip_info;
         if (esp_netif_get_ip_info(br_netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
-            snprintf(row, sizeof(row), "<tr><td>Management IP:</td><td>" IPSTR "</td></tr>",
+            snprintf(row, sizeof(row), "<tr><td data-i18n='mgmt_ip'>Mgmt IP</td><td class='mono'>" IPSTR "</td></tr>",
                      IP2STR(&ip_info.ip));
         } else {
-            snprintf(row, sizeof(row), "<tr><td>Management IP:</td><td>N/A</td></tr>");
+            snprintf(row, sizeof(row), "<tr><td data-i18n='mgmt_ip'>Mgmt IP</td><td>N/A</td></tr>");
         }
     } else {
         esp_ip4_addr_t addr;
         addr.addr = my_ip;
         if (my_ip != 0) {
-            snprintf(row, sizeof(row), "<tr><td>Management IP:</td><td>" IPSTR "</td></tr>",
+            snprintf(row, sizeof(row), "<tr><td data-i18n='mgmt_ip'>Mgmt IP</td><td class='mono'>" IPSTR "</td></tr>",
                      IP2STR(&addr));
         } else {
-            snprintf(row, sizeof(row), "<tr><td>Management IP:</td><td>N/A</td></tr>");
+            snprintf(row, sizeof(row), "<tr><td data-i18n='mgmt_ip'>Mgmt IP</td><td>N/A</td></tr>");
         }
     }
     SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
 
-    /* Stream AP SSID row */
-    if (ap_disabled) {
-        SEND_CHUNK(req,
-            "<tr><td>WiFi AP:</td><td><strong style='color:#ff5252;'>Disabled</strong></td></tr>",
-            HTTPD_RESP_USE_STRLEN);
-    } else {
-        char safe_ap_ssid[200];
-        html_escape_to(safe_ap_ssid, sizeof(safe_ap_ssid), ap_ssid);
-        snprintf(row, sizeof(row), "<tr><td>WiFi AP:</td><td><strong>%s</strong></td></tr>", safe_ap_ssid);
-        SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
-    }
-
-    /* Stream Connected Clients row */
-    resync_connect_count();
-    snprintf(row, sizeof(row), "<tr><td>Clients:</td><td>%d</td></tr>", connect_count);
-    SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
-
-    /* Stream Traffic stats row */
-    uint64_t bytes_sent = get_sta_bytes_sent();
-    uint64_t bytes_received = get_sta_bytes_received();
-    char sent_buf[16], recv_buf[16];
-    format_bytes_human(bytes_sent, sent_buf, sizeof(sent_buf));
-    format_bytes_human(bytes_received, recv_buf, sizeof(recv_buf));
-    snprintf(row, sizeof(row), "<tr><td>Traffic:</td><td>%s sent / %s received</td></tr>", sent_buf, recv_buf);
-    SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
-
-    /* Stream PCAP status row */
-    {
-        pcap_capture_mode_t pcap_mode = pcap_get_mode();
-        const char *pcap_color = (pcap_mode != PCAP_MODE_OFF) ? "#4caf50" : "#888";
-        snprintf(row, sizeof(row),
-            "<tr><td>PCAP:</td><td><strong style='color:%s;'>%s</strong> &mdash; %lu captured, %lu dropped%s</td></tr>",
-            pcap_color, pcap_mode_to_string(pcap_mode),
-            (unsigned long)pcap_get_captured_count(),
-            (unsigned long)pcap_get_dropped_count(),
-            pcap_client_connected() ? " (client connected)" : "");
-        SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
-    }
-
-    /* Stream Uptime row */
-    char uptime_str[32];
-    format_uptime(get_uptime_seconds(), uptime_str, sizeof(uptime_str));
-    char boot_time_str[32];
-    format_boot_time(boot_time_str, sizeof(boot_time_str));
-    snprintf(row, sizeof(row), "<tr><td>Uptime:</td><td>%s (since %s)</td></tr>", uptime_str, boot_time_str);
-    SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
-
-    /* Stream Free Heap row */
-    snprintf(row, sizeof(row), "<tr><td>Free Heap:</td><td>%lu bytes</td></tr>",
-             (unsigned long)esp_get_free_heap_size());
-    SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
-
-    /* Stream Work Mode & Field-Ops rows */
+    /* Stream Work Mode & DHCP Mode rows */
     {
         field_stats_t fst;
         field_ops_get_stats(&fst);
         snprintf(row, sizeof(row),
-                 "<tr><td>Work Mode:</td><td><strong style='color:#ffb300;'>%s</strong></td></tr>",
-                 op_mode == 1 ? "Mode B: Hotspot Share (STA &rarr; ETH)" : "Mode A: L2 Bridge (Debug)");
+                 "<tr><td data-i18n='work_mode'>Work Mode</td><td><strong id='s_mode' data-m='%d' style='color:#ffb300;'>%s</strong></td></tr>",
+                 op_mode == 1 ? 1 : 0,
+                 op_mode == 1 ? "Mode B: Hotspot Share" : "Mode A: L2 Bridge");
         SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
 
         if (op_mode == 0) {
             snprintf(row, sizeof(row),
-                     "<tr><td>Wired Broadcast:</td><td>%lu pps (ARP %lu) · DHCP: %s</td></tr>",
-                     (unsigned long)fst.bcast_pps, (unsigned long)fst.arp_pps,
+                     "<tr><td data-i18n='dhcp_mode'>DHCP Mode</td><td id='s_dhcp'>%s</td></tr>",
                      fst.fallback_dhcp_active ? "Fallback (10.254.254.x)" : (fst.upstream_dhcp_seen ? "Upstream" : "Idle"));
             SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
         } else if (br_netif) {
@@ -407,12 +354,47 @@ static esp_err_t stream_index_html(httpd_req_t *req, bool authenticated,
                         cnt++;
                     }
                 }
-                snprintf(row, sizeof(row), "<tr><td>ETH Clients:</td><td style='font-family:monospace;font-size:0.85rem;'>%s</td></tr>",
+                snprintf(row, sizeof(row), "<tr><td data-i18n='eth_clients'>ETH Clients</td><td class='mono'>%s</td></tr>",
                          cnt > 0 ? clist : "None");
                 SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
             }
         }
     }
+
+    /* Stream AP SSID + Clients compact row */
+    resync_connect_count();
+    if (ap_disabled) {
+        SEND_CHUNK(req,
+            "<tr><td data-i18n='wifi_ap'>Wi-Fi AP</td><td><strong style='color:#ff5252;'>Disabled</strong></td></tr>",
+            HTTPD_RESP_USE_STRLEN);
+    } else {
+        char safe_ap_ssid[200];
+        html_escape_to(safe_ap_ssid, sizeof(safe_ap_ssid), ap_ssid);
+        snprintf(row, sizeof(row), "<tr><td data-i18n='wifi_ap'>Wi-Fi AP</td><td><strong>%s</strong> (%d)</td></tr>",
+                 safe_ap_ssid, connect_count);
+        SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
+    }
+
+    /* Stream Traffic stats row */
+    uint64_t bytes_sent = get_sta_bytes_sent();
+    uint64_t bytes_received = get_sta_bytes_received();
+    char sent_buf[16], recv_buf[16];
+    format_bytes_human(bytes_sent, sent_buf, sizeof(sent_buf));
+    format_bytes_human(bytes_received, recv_buf, sizeof(recv_buf));
+    snprintf(row, sizeof(row), "<tr><td data-i18n='traffic'>Traffic</td><td>&uarr; %s &middot; &darr; %s</td></tr>", sent_buf, recv_buf);
+    SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
+
+    /* Stream Uptime + Free Heap compact rows */
+    char uptime_str[32];
+    format_uptime(get_uptime_seconds(), uptime_str, sizeof(uptime_str));
+    char boot_time_str[32];
+    format_boot_time(boot_time_str, sizeof(boot_time_str));
+    snprintf(row, sizeof(row), "<tr><td data-i18n='uptime'>Uptime</td><td>%s <span style='color:#888;font-size:0.78rem;'>(%s)</span></td></tr>", uptime_str, boot_time_str);
+    SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
+
+    snprintf(row, sizeof(row), "<tr><td data-i18n='free_heap'>Free Heap</td><td>%lu KB</td></tr>",
+             (unsigned long)(esp_get_free_heap_size() / 1024));
+    SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
 
     /* Close status table */
     SEND_CHUNK(req, INDEX_CHUNK_STATUS_CLOSE, HTTPD_RESP_USE_STRLEN);
@@ -422,92 +404,63 @@ static esp_err_t stream_index_html(httpd_req_t *req, bool authenticated,
         SEND_CHUNK(req, INDEX_CHUNK_FIELD_LIVE, HTTPD_RESP_USE_STRLEN);
     }
 
-    /* Navigation buttons + 1-tap mode switch */
-    SEND_CHUNK(req, INDEX_CHUNK_BUTTONS, HTTPD_RESP_USE_STRLEN);
+    /* Navigation buttons + 1-tap mode switch side-by-side */
+    SEND_CHUNK(req, INDEX_CHUNK_BUTTONS_OPEN, HTTPD_RESP_USE_STRLEN);
     if (authenticated || !password_protection_enabled) {
         if (op_mode == 1) {
             SEND_CHUNK(req,
-                "<div class='button-container' style='margin-top:0.5rem;'>"
-                "<a href='/config?field_save=1&amp;op_mode=0' class='nav-button' style='background:#2e7d32;color:#fff;'>Switch Back to Mode A (L2 Bridge)</a>"
-                "</div>", HTTPD_RESP_USE_STRLEN);
+                "<a href='/config?field_save=1&amp;op_mode=0' class='nav-button nav-green' data-i18n='btn_to_a'>Switch to Mode A (Bridge)</a>",
+                HTTPD_RESP_USE_STRLEN);
         } else if (sta_ssid && sta_ssid[0] != '\0') {
-            char safe_s[96];
-            html_escape_to(safe_s, sizeof(safe_s), sta_ssid);
-            snprintf(row, sizeof(row),
-                "<div class='button-container' style='margin-top:0.5rem;'>"
-                "<a href='/config?field_save=1&amp;op_mode=1' class='nav-button' style='background:#1565c0;color:#fff;'>Switch to Mode B (Hotspot: %s)</a>"
-                "</div>", safe_s);
-            SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
+            SEND_CHUNK(req,
+                "<a href='/config?field_save=1&amp;op_mode=1' class='nav-button nav-blue' data-i18n='btn_to_b'>Switch to Mode B (Hotspot)</a>",
+                HTTPD_RESP_USE_STRLEN);
         }
     }
+    SEND_CHUNK(req, INDEX_CHUNK_BUTTONS_CLOSE, HTTPD_RESP_USE_STRLEN);
 
-    /* --- Auth UI Section (streamed directly) --- */
-
-    /* Show message if any */
+    /* --- Auth UI Section --- */
     if (login_message[0] != '\0') {
-        const char* msg_style;
-        if (strstr(login_message, "ERROR") != NULL) {
-            msg_style = "background: #ffebee; color: #c62828; border: 2px solid #ef5350";
-        } else {
-            msg_style = "background: #e8f5e9; color: #2e7d32; border: 2px solid #66bb6a";
-        }
+        const char* msg_style = (strstr(login_message, "ERROR") != NULL)
+            ? "background:rgba(211,47,47,0.2);color:#ff8a80;border:1px solid #ef5350"
+            : "background:rgba(46,125,50,0.2);color:#81c784;border:1px solid #66bb6a";
         snprintf(row, sizeof(row),
-                 "<div style='margin-top: 1.5rem; padding: 1rem; %s; border-radius: 8px; font-size: 0.95rem;'>%s</div>",
+                 "<div style='margin-top:0.6rem;padding:0.55rem 0.75rem;%s;border-radius:8px;font-size:0.84rem;'>%s</div>",
                  msg_style, login_message);
         SEND_CHUNK(req, row, HTTPD_RESP_USE_STRLEN);
     }
 
-    /* Show warning if no password protection */
-    if (!password_protection_enabled) {
-        SEND_CHUNK(req,
-            "<div style='margin-top: 1.5rem; padding: 1rem; background: #fff3cd; border: 2px solid #ffa726; border-radius: 8px;'>"
-            "<strong style='color: #f57c00;'>No Password Protection</strong>"
-            "<p style='margin-top: 0.5rem; color: #666; font-size: 0.9rem;'>Anyone on this network can access bridge settings. Set a password below.</p>"
-            "</div>", HTTPD_RESP_USE_STRLEN);
-    }
-
-    /* Show login form if password is set and not authenticated — POST method */
     if (password_protection_enabled && !authenticated) {
         SEND_CHUNK(req,
-            "<div style='margin-top: 1.5rem; padding: 1.5rem; background: rgba(40, 30, 15, 0.6); border: 1px solid rgba(255, 179, 0, 0.2); border-radius: 12px;'>"
-            "<h2 style='margin-top: 0; margin-bottom: 1rem; color: #ffb300; font-size: 1.1rem;'>Login Required</h2>"
+            "<div class='card' style='margin-top:0.7rem;padding:0.75rem;'>"
+            "<h2 style='margin-top:0;' data-i18n='pwd_login'>Login Required</h2>"
             "<form action='' method='POST'>"
-            "<input type='password' name='login_password' placeholder='Enter password' style='width: 100%; padding: 0.75rem; margin-bottom: 0.75rem; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,179,0,0.3); border-radius: 8px; color: #e0e0e0; font-size: 1rem;'/>"
-            "<input type='submit' value='Login' style='width: 100%; padding: 0.75rem; background: linear-gradient(135deg, #f7971e 0%, #ffd200 100%); color: #1a1510; border: none; border-radius: 8px; font-size: 1rem; font-weight: 600; cursor: pointer;'/>"
-            "</form>"
-            "</div>", HTTPD_RESP_USE_STRLEN);
+            "<input type='password' name='login_password' placeholder='Password' style='width:100%;padding:0.5rem 0.65rem;margin-bottom:0.5rem;background:rgba(255,255,255,0.08);border:1px solid rgba(255,179,0,0.3);border-radius:7px;color:#e0e0e0;font-size:0.9rem;'/>"
+            "<button type='submit' class='nav-button' style='width:100%;' data-i18n='pwd_btn_login'>Login</button>"
+            "</form></div>", HTTPD_RESP_USE_STRLEN);
     }
 
-    /* Show password management form if authenticated or no password set — POST method */
     if (authenticated || !password_protection_enabled) {
-        const char* form_title = password_protection_enabled ? "Change Password" : "Set Password";
         SEND_CHUNK(req,
-            "<div style='margin-top: 1.5rem; padding: 1.5rem; background: rgba(40, 30, 15, 0.6); border: 1px solid rgba(255, 179, 0, 0.2); border-radius: 12px;'>"
-            "<h2 style='margin-top: 0; margin-bottom: 1rem; color: #ffb300; font-size: 1.1rem;'>", HTTPD_RESP_USE_STRLEN);
-        SEND_CHUNK(req, form_title, HTTPD_RESP_USE_STRLEN);
-        SEND_CHUNK(req,
-            "</h2>"
-            "<form action='' method='POST'>"
-            "<input type='password' name='new_password' placeholder='New password (empty to disable)' style='width: 100%; padding: 0.75rem; margin-bottom: 0.75rem; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,179,0,0.3); border-radius: 8px; color: #e0e0e0; font-size: 1rem;'/>"
-            "<input type='password' name='confirm_password' placeholder='Confirm password' style='width: 100%; padding: 0.75rem; margin-bottom: 0.75rem; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,179,0,0.3); border-radius: 8px; color: #e0e0e0; font-size: 1rem;'/>"
-            "<input type='submit' value='", HTTPD_RESP_USE_STRLEN);
-        SEND_CHUNK(req, form_title, HTTPD_RESP_USE_STRLEN);
-        SEND_CHUNK(req,
-            "' style='width: 100%; padding: 0.75rem; background: linear-gradient(135deg, #e65100 0%, #bf360c 100%); color: #fff; border: none; border-radius: 8px; font-size: 1rem; font-weight: 600; cursor: pointer;'/>"
-            "<p style='margin-top: 0.75rem; color: #888; font-size: 0.85rem;'>Leave empty to disable password protection.</p>"
-            "</form>"
-            "</div>", HTTPD_RESP_USE_STRLEN);
+            "<details class='adv-box'><summary data-i18n='pwd_box'>Web Password (Optional)</summary>"
+            "<form action='' method='POST' style='margin-top:0.55rem;'>"
+            "<input type='password' name='new_password' placeholder='New password' style='width:100%;padding:0.48rem 0.6rem;margin-bottom:0.4rem;background:rgba(255,255,255,0.08);border:1px solid rgba(255,179,0,0.25);border-radius:7px;color:#e0e0e0;font-size:0.86rem;'/>"
+            "<input type='password' name='confirm_password' placeholder='Confirm password' style='width:100%;padding:0.48rem 0.6rem;margin-bottom:0.45rem;background:rgba(255,255,255,0.08);border:1px solid rgba(255,179,0,0.25);border-radius:7px;color:#e0e0e0;font-size:0.86rem;'/>"
+            "<button type='submit' class='nav-button' style='width:100%;background:linear-gradient(135deg,#e65100 0%,#bf360c 100%);color:#fff;' data-i18n='pwd_set'>Save Password</button>"
+            "<p style='margin-top:0.35rem;color:#888;font-size:0.76rem;' data-i18n='pwd_hint'>Leave empty to disable password protection.</p>"
+            "</form></details>", HTTPD_RESP_USE_STRLEN);
     }
 
-    /* Footer */
+    /* Footer + inline i18n/live script (streamed separately so script is never truncated) */
     {
         const esp_app_desc_t *app_desc = esp_app_get_description();
-        char footer[512];
-        snprintf(footer, sizeof(footer), INDEX_CHUNK_TAIL,
+        char footer[384];
+        snprintf(footer, sizeof(footer), INDEX_CHUNK_FOOTER,
                  app_desc ? app_desc->version : "unknown",
                  app_desc ? app_desc->date : "",
                  app_desc ? app_desc->time : "");
         SEND_CHUNK(req, footer, HTTPD_RESP_USE_STRLEN);
+        SEND_CHUNK(req, INDEX_CHUNK_SCRIPT, HTTPD_RESP_USE_STRLEN);
     }
 
     /* End chunked response */
@@ -925,7 +878,7 @@ static esp_err_t api_field_get_handler(httpd_req_t *req)
         "\"rx_pps\":%lu,\"storm\":%s,\"top_mac\":\"%s\",\"top_pps\":%lu,"
         "\"sta_count\":%u,\"uptime\":%lu,\"pcap_on\":%s,\"pcap_client\":%s,"
         "\"subnets\":[",
-        app_desc ? app_desc->version : "3.2.5-geekops",
+        app_desc ? app_desc->version : "3.2.9-geekops",
         op_mode == 1 ? "share" : "bridge",
         eth_link_is_up ? "true" : "false",
         eth_speed, eth_duplex, dhcp_mode,
@@ -1314,7 +1267,7 @@ static esp_err_t config_get_handler(httpd_req_t *req)
     /* Chunk 2: Logout button (if authenticated) */
     if (session_active && password_protection_enabled) {
         SEND_CHUNK(req,
-            "<a href='/?logout=1' style='padding: 0.4rem 1rem; background: rgba(255,82,82,0.15); color: #ff5252; border: 1px solid #ff5252; border-radius: 6px; text-decoration: none; font-size: 0.85rem; font-weight: 500;'>Logout</a>",
+            "<a href='/?logout=1' class='pill-btn pill-red' data-i18n='logout'>Logout</a>",
             HTTPD_RESP_USE_STRLEN);
     }
 

@@ -226,6 +226,7 @@ static void eth_event_handler(void* arg, esp_event_base_t event_base,
     if (event_base == ETH_EVENT) {
         if (event_id == ETHERNET_EVENT_CONNECTED) {
             ESP_LOGI(TAG, "Ethernet link up");
+            init_byte_counter();
             field_ops_on_eth_link(true);
             // bridgeif_init() in lwIP hardcodes netif->hostname = "lwip"; override it here
             // after the bridge netif is fully initialized, before DHCP sends DISCOVER
@@ -808,6 +809,8 @@ char* param_set_default(const char* def_val) {
 
 void app_main(void)
 {
+    setenv("TZ", "CST-8", 1);
+    tzset();
     initialize_nvs();
     load_log_level();
     check_power_cycle_factory_reset(); // Check for power-cycle factory reset request
