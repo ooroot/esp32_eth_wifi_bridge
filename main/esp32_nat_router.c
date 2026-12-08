@@ -253,16 +253,20 @@ static void eth_event_handler(void* arg, esp_event_base_t event_base,
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_ETH_GOT_IP) {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
         ESP_LOGI(TAG, "Bridge got ip:" IPSTR, IP2STR(&event->ip_info.ip));
-        ap_connect = true;
+        if (eth_link_is_up) {
+            ap_connect = true;
+        }
         my_ip = event->ip_info.ip.addr;
         field_ops_on_bridge_got_upstream_ip();
 
         init_byte_counter();
-        syslog_notify_connected();
+        if (eth_link_is_up) {
+            syslog_notify_connected();
+        }
         mdns_responder_set_ip(event->ip_info.ip.addr);
 
-        /* Start SNTP if not already running */
-        if (esp_sntp_get_sync_status() == SNTP_SYNC_STATUS_RESET) {
+        /* Start SNTP only when a gateway is present */
+        if (event->ip_info.gw.addr != 0 && esp_sntp_get_sync_status() == SNTP_SYNC_STATUS_RESET) {
             esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
             esp_sntp_setservername(0, "pool.ntp.org");
             esp_sntp_init();

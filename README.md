@@ -1,4 +1,4 @@
-# WT32-ETH01 极客运维双模固件 (`v3.2.1-geekops`)
+# WT32-ETH01 极客运维双模固件 (`v3.2.2-geekops`)
 
 基于 [martin-ger/esp32_eth_wifi_bridge](https://github.com/martin-ger/esp32_eth_wifi_bridge) (`v3.1.0`, ESP-IDF `v5.5.4`) 深度定制，专为**安防监控工地调试**与 **极客运维 (GeekOps)** 配套打造的 WT32-ETH01 双模固件。
 

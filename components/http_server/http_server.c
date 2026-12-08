@@ -290,8 +290,8 @@ static esp_err_t stream_index_html(httpd_req_t *req, bool authenticated,
     /* Open status table */
     SEND_CHUNK(req, INDEX_CHUNK_STATUS_OPEN, HTTPD_RESP_USE_STRLEN);
 
-    /* Stream ETH link status */
-    if (ap_connect) {
+    /* Stream ETH link status (physical RJ45 link, not fallback IP state) */
+    if (eth_link_is_up) {
         SEND_CHUNK(req,
             "<tr><td>ETH Link:</td><td><strong style='color:#4caf50;'>Connected</strong></td></tr>",
             HTTPD_RESP_USE_STRLEN);

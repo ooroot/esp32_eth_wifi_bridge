@@ -545,11 +545,13 @@ static void field_ops_task(void *arg) {
                 ipInfo.ip.addr = esp_ip4addr_aton("10.254.254.254");
                 ipInfo.netmask.addr = esp_ip4addr_aton("255.255.255.0");
                 ipInfo.gw.addr = 0; // No fake gateway
+                s_fallback_br_ip_active = true;
                 if (esp_netif_set_ip_info(br_netif, &ipInfo) == ESP_OK) {
-                    s_fallback_br_ip_active = true;
                     my_ip = ipInfo.ip.addr;
                     mdns_responder_set_ip(my_ip);
                     ESP_LOGI(TAG, "No upstream DHCP; bridge fallback management IP active at 10.254.254.254 (no gateway)");
+                } else {
+                    s_fallback_br_ip_active = false;
                 }
             }
         }
