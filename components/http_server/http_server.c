@@ -861,7 +861,7 @@ static esp_err_t api_field_get_handler(httpd_req_t *req)
 
     const esp_app_desc_t *app_desc = esp_app_get_description();
     const char *dhcp_mode = (op_mode == 1) ? "share_nat"
-                          : (st.fallback_dhcp_active ? "fallback"
+                          : ((st.fallback_dhcp_active || st.fallback_br_ip_active) ? "fallback"
                           : (st.upstream_dhcp_seen ? "upstream" : "idle"));
 
     const size_t json_cap = 1536;

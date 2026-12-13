@@ -11,7 +11,9 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_netif.h"
+#include "esp_wifi.h"
 #include "lwip/pbuf.h"
+#include "lwip/sockets.h"
 #include "lwip/tcpip.h"
 #include "lwip/ip_addr.h"
 #include "field_ops.h"
@@ -119,6 +121,9 @@ static volatile bool s_br_has_upstream_ip = false;
 static volatile bool s_fallback_dhcp_active = false;
 static volatile bool s_fallback_br_ip_active = false;
 static volatile bool s_need_revert_dhcpc = false;
+static volatile bool s_had_fallback_lease = false;
+static volatile bool s_had_upstream_ip = false;
+static volatile bool s_need_deauth_sta = false;
 
 // Pending Wi-Fi DHCPDISCOVER table (max 4 concurrent clients)
 #define MAX_PENDING_DHCP 4
@@ -214,8 +219,10 @@ static void record_vlan_id(uint16_t vid, int64_t now) {
 }
 
 static void record_wired_ip(const uint8_t ip[4], int64_t now) {
-    if (ip[0] == 0 || ip[0] == 127 || ip[0] >= 224) return;
-    if (ip[0] == 169 && ip[1] == 254) return; // APIPA
+    bool is_priv = (ip[0] == 10)
+                || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31)
+                || (ip[0] == 192 && ip[1] == 168);
+    if (!is_priv) return; // ignore public WAN return traffic / multicast / loopback
     if (ip[0] == 10 && ip[1] == 254 && ip[2] == 254) return; // our fallback subnet
 
     int slot = -1;
@@ -570,8 +577,13 @@ void field_ops_on_eth_link(bool up) {
 void field_ops_on_bridge_got_upstream_ip(void) {
     if (!s_fallback_br_ip_active) {
         s_br_has_upstream_ip = true;
+        s_had_upstream_ip = true;
         s_upstream_dhcp_us = esp_timer_get_time();
         s_fallback_dhcp_active = false;
+        if (s_had_fallback_lease) {
+            s_had_fallback_lease = false;
+            s_need_deauth_sta = true;
+        }
     }
 }
 
@@ -877,6 +889,7 @@ bool field_ops_on_ap_rx(struct pbuf *p) {
         if (!upstream_fresh && (now - s_pending[slot].discover_us) >= 1000000LL) {
             s_pending[slot].offered = true;
             s_fallback_dhcp_active = true;
+            s_had_fallback_lease = true;
             queue_wifi_dhcp_reply(2, xid, flags, chaddr, NULL, s_pending[slot].offer_ip);
         }
         return false; // Always forward DISCOVER to ETH first so real router can reply
@@ -898,6 +911,7 @@ bool field_ops_on_ap_rx(struct pbuf *p) {
             else if (has_req_ip) memcpy(ip_out, req_ip, 4);
             else pick_client_ip(chaddr, ip_out);
             s_fallback_dhcp_active = true;
+            s_had_fallback_lease = true;
             queue_wifi_dhcp_reply(5, xid, flags, chaddr, ciaddr, ip_out);
             return true; // Consume locally; do not spam ETH with request for virtual server
         }
@@ -991,6 +1005,13 @@ static void field_ops_task(void *arg) {
 
         bool upstream_fresh = (s_upstream_dhcp_us > 0 && (now - s_upstream_dhcp_us) < 15000000LL) || s_br_has_upstream_ip;
 
+        // 1b. Kick stale Wi-Fi STA leases once after subnet transition (fallback <-> upstream)
+        if (s_need_deauth_sta) {
+            s_need_deauth_sta = false;
+            ESP_LOGI(TAG, "Subnet changed; deauthing Wi-Fi STAs so phone auto-reacquires new IP");
+            esp_wifi_deauth_sta(0);
+        }
+
         // 2. Revert fallback bridge IP to DHCP client if upstream DHCP appeared or ETH re-linked
         if (s_need_revert_dhcpc && br_netif) {
             s_need_revert_dhcpc = false;
@@ -1015,6 +1036,7 @@ static void field_ops_task(void *arg) {
             if (!s_pending[i].offered && age >= 1200000LL) {
                 s_pending[i].offered = true;
                 s_fallback_dhcp_active = true;
+                s_had_fallback_lease = true;
                 queue_wifi_dhcp_reply(2, s_pending[i].xid, s_pending[i].flags,
                                       s_pending[i].chaddr, NULL, s_pending[i].offer_ip);
             } else if (age > 15000000LL) {
@@ -1036,6 +1058,10 @@ static void field_ops_task(void *arg) {
                     my_ip = ipInfo.ip.addr;
                     mdns_responder_set_ip(my_ip);
                     ESP_LOGI(TAG, "No upstream DHCP; bridge fallback management IP active at 10.254.254.254 (no gateway)");
+                    if (s_had_upstream_ip) {
+                        s_had_upstream_ip = false;
+                        esp_wifi_deauth_sta(0);
+                    }
                 } else {
                     s_fallback_br_ip_active = false;
                 }
@@ -1044,8 +1070,46 @@ static void field_ops_task(void *arg) {
     }
 }
 
+static void wt32_beacon_task(void *arg) {
+    (void)arg;
+    while (true) {
+        int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (fd < 0) {
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
+        int opt = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct sockaddr_in bind_addr;
+        memset(&bind_addr, 0, sizeof(bind_addr));
+        bind_addr.sin_family = AF_INET;
+        bind_addr.sin_port = htons(19001);
+        bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+            close(fd);
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
+        char buf[64];
+        while (true) {
+            struct sockaddr_in from;
+            socklen_t flen = sizeof(from);
+            int n = recvfrom(fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from, &flen);
+            if (n < 0) break;
+            buf[n] = '\0';
+            if (strncmp(buf, "WT32_DISCOVER", 13) == 0 || strncmp(buf, "GEEKOPS_WT32", 12) == 0) {
+                const char *reply = "WT32_GEEKOPS";
+                sendto(fd, reply, strlen(reply), 0, (struct sockaddr *)&from, flen);
+            }
+        }
+        close(fd);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
 void field_ops_start(void) {
     xTaskCreate(field_ops_task, "field_ops", 3072, NULL, 4, NULL);
+    xTaskCreate(wt32_beacon_task, "wt32_beacon", 2560, NULL, 3, NULL);
 }
 
 void field_ops_get_stats(field_stats_t *out) {
