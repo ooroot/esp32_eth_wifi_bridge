@@ -194,6 +194,7 @@ void init_byte_counter(void) {
             sta_netif->input = netif_input_hook;
             original_netif_linkoutput = sta_netif->linkoutput;
             sta_netif->linkoutput = netif_linkoutput_hook;
+            field_ops_set_eth_tx(sta_netif, original_netif_linkoutput);
             ESP_LOGI(TAG, "Byte counter initialized for ETH interface");
         }
     }

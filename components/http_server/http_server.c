@@ -931,6 +931,154 @@ static httpd_uri_t api_fieldp = {
     .handler   = api_field_get_handler,
 };
 
+static esp_err_t api_probe_loop_handler(httpd_req_t *req) {
+    int ms = 1000;
+    char qbuf[64], val[16];
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK) {
+        if (httpd_query_key_value(qbuf, "ms", val, sizeof(val)) == ESP_OK) ms = atoi(val);
+    }
+    field_loop_result_t r;
+    if (!field_ops_probe_loop(ms, &r)) {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"ok\":false,\"error\":\"eth not ready\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+    char mac_s[20] = "", ip_s[20] = "";
+    if (r.top_count > 0) {
+        snprintf(mac_s, sizeof(mac_s), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 r.top_mac[0], r.top_mac[1], r.top_mac[2], r.top_mac[3], r.top_mac[4], r.top_mac[5]);
+        if ((r.top_ip[0] | r.top_ip[1] | r.top_ip[2] | r.top_ip[3]) != 0) {
+            snprintf(ip_s, sizeof(ip_s), "%u.%u.%u.%u", r.top_ip[0], r.top_ip[1], r.top_ip[2], r.top_ip[3]);
+        }
+    }
+    char json[384];
+    int n = snprintf(json, sizeof(json),
+        "{\"ok\":true,\"iface\":\"eth0\",\"ms\":%d,\"sent\":%d,\"echo\":%d,\"echoLatencyMs\":%d,"
+        "\"totalFrames\":%d,\"bcast\":%d,\"mcast\":%d,\"arp\":%d,\"udp\":%d,\"dhcp\":%d,\"stp\":%d,"
+        "\"pps\":%d,\"topMac\":\"%s\",\"topIp\":\"%s\",\"topCount\":%d}",
+        r.ms, r.sent, r.echo, r.echo_latency_ms,
+        r.total_frames, r.bcast, r.mcast, r.arp, r.udp, r.dhcp, r.stp,
+        r.pps, mac_s, ip_s, r.top_count);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_send(req, json, n);
+    return ESP_OK;
+}
+
+static esp_err_t api_probe_dhcp_handler(httpd_req_t *req) {
+    int ms = 2500;
+    char qbuf[64], val[16];
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK) {
+        if (httpd_query_key_value(qbuf, "ms", val, sizeof(val)) == ESP_OK) ms = atoi(val);
+    }
+    field_dhcp_result_t r;
+    if (!field_ops_probe_dhcp(ms, &r)) {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"ok\":false,\"error\":\"eth not ready\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+    char *json = (char *)malloc(2048);
+    if (!json) {
+        httpd_resp_send_500(req);
+        return ESP_OK;
+    }
+    int pos = snprintf(json, 2048, "{\"ok\":true,\"iface\":\"eth0\",\"ms\":%d,\"servers\":[", r.ms);
+    for (int i = 0; i < r.count && i < 8 && pos < 1750; i++) {
+        const field_dhcp_server_t *sv = &r.servers[i];
+        char sip[20], oip[20], gw[20] = "", mk[20] = "", dns[20] = "", mac[20];
+        snprintf(sip, sizeof(sip), "%u.%u.%u.%u", sv->server_ip[0], sv->server_ip[1], sv->server_ip[2], sv->server_ip[3]);
+        snprintf(oip, sizeof(oip), "%u.%u.%u.%u", sv->offered_ip[0], sv->offered_ip[1], sv->offered_ip[2], sv->offered_ip[3]);
+        if (sv->router[0] | sv->router[1] | sv->router[2] | sv->router[3])
+            snprintf(gw, sizeof(gw), "%u.%u.%u.%u", sv->router[0], sv->router[1], sv->router[2], sv->router[3]);
+        if (sv->mask[0] | sv->mask[1] | sv->mask[2] | sv->mask[3])
+            snprintf(mk, sizeof(mk), "%u.%u.%u.%u", sv->mask[0], sv->mask[1], sv->mask[2], sv->mask[3]);
+        if (sv->dns[0] | sv->dns[1] | sv->dns[2] | sv->dns[3])
+            snprintf(dns, sizeof(dns), "%u.%u.%u.%u", sv->dns[0], sv->dns[1], sv->dns[2], sv->dns[3]);
+        snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 sv->mac[0], sv->mac[1], sv->mac[2], sv->mac[3], sv->mac[4], sv->mac[5]);
+        pos += snprintf(json + pos, 2048 - pos,
+            "%s{\"serverIp\":\"%s\",\"mac\":\"%s\",\"offeredIp\":\"%s\",\"router\":\"%s\",\"subnetMask\":\"%s\",\"dns\":\"%s\",\"leaseSec\":%lu}",
+            i > 0 ? "," : "", sip, mac, oip, gw, mk, dns, (unsigned long)sv->lease_sec);
+    }
+    pos += snprintf(json + pos, 2048 - pos, "]}");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_send(req, json, pos);
+    free(json);
+    return ESP_OK;
+}
+
+static esp_err_t api_probe_arp_handler(httpd_req_t *req) {
+    char qbuf[96], ip_str[32] = "";
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK) {
+        httpd_query_key_value(qbuf, "ip", ip_str, sizeof(ip_str));
+    }
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    if (sscanf(ip_str, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 || a > 255 || b > 255 || c > 255 || d > 255) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"ok\":false,\"error\":\"invalid ip\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+    uint8_t tip[4] = {(uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d};
+    field_arp_result_t r;
+    if (!field_ops_probe_arp(tip, 600, &r)) {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"ok\":false,\"error\":\"eth not ready\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+    char json[512];
+    int pos = snprintf(json, sizeof(json), "{\"ok\":true,\"iface\":\"eth0\",\"ip\":\"%u.%u.%u.%u\",\"count\":%d,\"conflict\":%s,\"replies\":[",
+                       a, b, c, d, r.count, r.conflict ? "true" : "false");
+    for (int i = 0; i < r.count && i < 8 && pos < 460; i++) {
+        pos += snprintf(json + pos, sizeof(json) - pos, "%s{\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"ip\":\"%u.%u.%u.%u\"}",
+                        i > 0 ? "," : "",
+                        r.macs[i][0], r.macs[i][1], r.macs[i][2], r.macs[i][3], r.macs[i][4], r.macs[i][5],
+                        a, b, c, d);
+    }
+    pos += snprintf(json + pos, sizeof(json) - pos, "]}");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_send(req, json, pos);
+    return ESP_OK;
+}
+
+static esp_err_t api_box_mode_handler(httpd_req_t *req) {
+    char qbuf[64], mode[16] = "";
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK) {
+        httpd_query_key_value(qbuf, "mode", mode, sizeof(mode));
+    }
+    int om = -1;
+    if (strcmp(mode, "l2") == 0 || strcmp(mode, "bridge") == 0) om = 0;
+    else if (strcmp(mode, "nat") == 0 || strcmp(mode, "share") == 0) om = 1;
+    if (om < 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"ok\":false,\"error\":\"invalid mode\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+    if (om == 1 && (!sta_ssid || sta_ssid[0] == '\0')) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"ok\":false,\"error\":\"hotspot SSID not configured\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+    set_config_param_int("op_mode", om);
+    op_mode = om;
+    char resp[96];
+    int n = snprintf(resp, sizeof(resp), "{\"ok\":true,\"mode\":\"%s\",\"applying\":true}", om == 1 ? "nat" : "l2");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_send(req, resp, n);
+    esp_timer_start_once(restart_timer, 500000);
+    return ESP_OK;
+}
+
+static httpd_uri_t api_probe_loopp = { .uri = "/api/probe/loop", .method = HTTP_GET, .handler = api_probe_loop_handler };
+static httpd_uri_t api_probe_dhcpp = { .uri = "/api/probe/dhcp", .method = HTTP_GET, .handler = api_probe_dhcp_handler };
+static httpd_uri_t api_probe_arpp  = { .uri = "/api/probe/arp",  .method = HTTP_GET, .handler = api_probe_arp_handler  };
+static httpd_uri_t api_box_modep   = { .uri = "/api/box/mode",   .method = HTTP_GET, .handler = api_box_mode_handler   };
+
 static httpd_uri_t indexp = {
     .uri       = "/",
     .method    = HTTP_GET,
@@ -1405,14 +1553,14 @@ httpd_handle_t start_webserver(uint16_t port)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = port;
     config.stack_size = 16384;
-    config.max_uri_handlers = 8;
+    config.max_uri_handlers = 16;
     config.max_uri_len = 1024;
     config.open_fn = http_open_fn;
     /* Fail a stalled send/recv fast (default 5s) so an abandoned connection
      * frees its socket and buffers quickly instead of pinning them; paired
      * with the SEND_CHUNK bail-out, a dead client costs ~one timeout total. */
-    config.send_wait_timeout = 2;
-    config.recv_wait_timeout = 2;
+    config.send_wait_timeout = 5;
+    config.recv_wait_timeout = 5;
     /* A WiFi client that just walks out of range never sends a TCP FIN, so its
      * connections sit in httpd's socket table forever, each pinning a netconn +
      * PCB + pbufs (the few-KB-per-disconnect leak).  After a few rounds the table
@@ -1436,6 +1584,10 @@ httpd_handle_t start_webserver(uint16_t port)
         httpd_register_uri_handler(server, &ota_uploadp);
         httpd_register_uri_handler(server, &factory_resetp);
         httpd_register_uri_handler(server, &api_fieldp);
+        httpd_register_uri_handler(server, &api_probe_loopp);
+        httpd_register_uri_handler(server, &api_probe_dhcpp);
+        httpd_register_uri_handler(server, &api_probe_arpp);
+        httpd_register_uri_handler(server, &api_box_modep);
 
         return server;
     }

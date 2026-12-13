@@ -75,6 +75,54 @@ void field_ops_on_bridge_got_upstream_ip(void);
 // Start background 1-second stats & fallback DHCP task (Mode A)
 void field_ops_start(void);
 
+typedef struct {
+    int      ms;
+    int      sent;
+    int      echo;
+    int      echo_latency_ms;
+    int      total_frames;
+    int      bcast;
+    int      mcast;
+    int      arp;
+    int      udp;
+    int      dhcp;
+    int      stp;
+    int      pps;
+    uint8_t  top_mac[6];
+    uint8_t  top_ip[4];
+    int      top_count;
+} field_loop_result_t;
+
+typedef struct {
+    uint8_t  server_ip[4];
+    uint8_t  mac[6];
+    uint8_t  offered_ip[4];
+    uint8_t  router[4];
+    uint8_t  mask[4];
+    uint8_t  dns[4];
+    uint32_t lease_sec;
+} field_dhcp_server_t;
+
+typedef struct {
+    int                 ms;
+    int                 count;
+    field_dhcp_server_t servers[8];
+} field_dhcp_result_t;
+
+typedef struct {
+    int     count;
+    bool    conflict;
+    uint8_t macs[8][6];
+} field_arp_result_t;
+
+// Called from netif_hooks.c when ETH netif hook is installed
+void field_ops_set_eth_tx(struct netif *netif, netif_linkoutput_fn orig_linkoutput);
+
+// Synchronous wired-side active probes (compatible with GeekOps OpenWrt agent v1.6.5 API)
+bool field_ops_probe_loop(int ms, field_loop_result_t *out);
+bool field_ops_probe_dhcp(int ms, field_dhcp_result_t *out);
+bool field_ops_probe_arp(const uint8_t target_ip[4], int ms, field_arp_result_t *out);
+
 // Snapshot latest 1-second wired-side statistics & passive discovery for /api/field
 void field_ops_get_stats(field_stats_t *out);
 
