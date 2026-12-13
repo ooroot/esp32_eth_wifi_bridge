@@ -39,18 +39,31 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v3.2.0-geekops' }}
-          name: WT32-ETH01 GeekOps Dual-Mode (${{ github.ref_type == 'tag' && github.ref_name || 'v3.2.0-geekops' }})
+          tag_name: ${{ github.ref_name }}
+          name: WT32-ETH01 GeekOps Dual-Mode (${{ github.ref_name }})
           body: |
-            基于 `martin-ger/esp32_eth_wifi_bridge` (v3.1.0, ESP-IDF v5.5.4) 定制的 WT32-ETH01 双模固件：
-            - **新板完整刷机（推荐）**：下载 `wt32-eth01-geekops-full-0x0.bin`，在烧录工具（ESP Flash Download Tool / `esptool.py`）中填入偏移地址 **`0x0`** 一次刷入即可。
-            - **老板网页 OTA 升级**：下载 `wt32-eth01-geekops-ota.bin`，进网页后台 `/config` → `Firmware Update (OTA)` 上传即可（已将 OTA 回滚确认延后至 Wi-Fi 与网页启动之后）。
+            基于 `martin-ger/esp32_eth_wifi_bridge` (`v3.1.0`, ESP-IDF `v5.5.4`) 深度定制的 WT32-ETH01 双模口袋运维网桥固件（可独立浏览器使用，亦可与 **极客运维 GeekOps Android** 免 Root 深度联动）。
 
-            ### 主要特性 (`v3.2.0-geekops`)
-            - **模式 A（默认 · L2 透明网桥）**：单向延迟兜底 DHCP 改用冷门防冲突网段 `10.254.254.x`（手机 `.253`，网桥 `.254`，**无假网关、绝不向有线口泄露、永不与 `192.168.x.x` 监控设备撞 IP**）；内置有线口广播统计 `/api/field` 与 `WIFI_PS_NONE` 低抖动优化。
-            - **模式 B（手机热点共享 · STA → ETH NAT）**：把手机 4G/5G 热点共享到 RJ45（`192.168.50.1/24` + 真实 DNS 广播），首页直显有线口已连设备 IP/MAC 与一键切回模式 A 按钮，30 秒连不上热点自动回退模式 A。
+            ### 刷机与升级
+            - **新板完整刷机（推荐）**：下载 `wt32-eth01-geekops-full-0x0.bin`，在 ESP Flash Download Tool / `esptool.py` 中从偏移地址 **`0x0`** 一次写入即可。
+            - **旧版网页 OTA 升级**：下载 `wt32-eth01-geekops-ota.bin`，打开网页后台 `/config` → `Firmware Update (OTA)` 上传升级（已开启回滚保护，确认延后至 Wi-Fi 与 HTTP 服务拉起之后）。
+
+            ### 本版核心能力（`v3.3.1-geekops`）
+            - **模式 A（默认 · L2 透明网桥）**：
+              - Wi-Fi AP 与 RJ45 同广播域二层透传，完整兼容海康 SADP / 大华 / 天视通 / 雄迈 / ONVIF / 跨段 ARP。
+              - **单向延迟兜底 DHCP**：有线口零泄露；有真路由器时自动透传，孤立交换机下仅向 Wi-Fi 侧下发防冲突网段 `10.254.254.x`（手机 `.253`，网桥 `.254`，无假网关）；**孤网 ↔ 上级 DHCP 切换时自动轻踢重拿 IP**，插拔网线免手动开关 Wi-Fi。
+              - **零发包被动嗅探**：实时发现内网私网段（自动过滤公网回包）、802.1Q VLAN 标签、交换机 LLDP/CDP 邻居，内置 3 秒连续防抖广播/ARP 风暴告警。
+            - **模式 B（手机热点共享 · STA → ETH NAT）**：
+              - 将手机 4G/5G 热点共享到 RJ45（`192.168.50.1/24` + 真实 DNS），首页直显有线口已连设备 IP/MAC；开机 30 秒连不上热点自动回退模式 A。
+            - **紧凑双语移动网页后台 + 远程抓包（独立可用）**：
+              - 移动端紧凑双语界面（自动识别中/英文并支持一键切换）、`CST-8` 本地时区。
+              - TCP `:19000` 按需输出标准 PCAP 原始帧流（固件层过滤 19000 端口自身流量防自激），电脑/Termux 可直接 `nc <ip> 19000 | tcpdump -nn -r -`。
+            - **盒子侧二层诊断下放 & 秒发现（极客运维免 Root 联动）**：
+              - **UDP `19001` 广播信标**：插入任意 DHCP 路由器后 App 50ms 自动发现新 IP，无需扫段。
+              - **有线口直探接口**：`/api/probe/loop`（二层回环 + Top 发包源）、`/api/probe/dhcp`（私接 DHCP 侦测）、`/api/probe/arp`（IP 冲突双 MAC 检测）、`/api/box/mode?mode=l2|nat`（App 远程一键切换双模式）。
           files: |
             out_fw/wt32-eth01-geekops-full-0x0.bin
             out_fw/wt32-eth01-geekops-ota.bin
