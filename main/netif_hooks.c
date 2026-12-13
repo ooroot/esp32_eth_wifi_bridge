@@ -132,10 +132,42 @@ void format_bytes_human(uint64_t bytes, char *buf, size_t len) {
         snprintf(buf, len, "%" PRIu64 " B", bytes);
 }
 
-// ETH port input hook: count received bytes, PCAP capture
+// Instant ETH->WiFi storm shield (100ms token bucket, max 10 bcast/mcast frames per 100ms = 100 pps)
+static int64_t s_eth_storm_win_us = 0;
+static uint32_t s_eth_storm_win_cnt = 0;
+
+// ETH port input hook: count received bytes, PCAP capture, storm shield
 static IRAM_ATTR err_t netif_input_hook(struct pbuf *p, struct netif *netif) {
-    // Field-ops wired-side broadcast/loop stats & upstream DHCP sniff
+    // Field-ops wired-side broadcast/loop stats & upstream DHCP sniff (always sees 100% of frames)
     field_ops_on_eth_rx(p);
+
+    // Storm shield: never bridge our own 0x9000 loopback probes to Wi-Fi, and cap
+    // eth->WiFi broadcast/multicast flooding at 100 pps so ESP32 Wi-Fi AP & HTTP API
+    // stay 100% responsive even under a 30,000 pps L2 loop storm.
+    if (p != NULL && p->len >= 14) {
+        const uint8_t *hdr = (const uint8_t *)p->payload;
+        uint16_t et = (uint16_t)((hdr[12] << 8) | hdr[13]);
+        uint16_t off = 14;
+        while ((et == 0x8100 || et == 0x88A8) && p->len >= off + 4) {
+            et = (uint16_t)((hdr[off + 2] << 8) | hdr[off + 3]);
+            off += 4;
+        }
+        if (et == 0x9000) {
+            pbuf_free(p);
+            return ERR_OK;
+        }
+        if (hdr[0] & 0x01) { // broadcast or multicast
+            int64_t now = esp_timer_get_time();
+            if (now - s_eth_storm_win_us >= 100000LL) {
+                s_eth_storm_win_us = now;
+                s_eth_storm_win_cnt = 0;
+            }
+            if (++s_eth_storm_win_cnt > 10) {
+                pbuf_free(p);
+                return ERR_OK;
+            }
+        }
+    }
 
     // PCAP capture (ETH interface)
     if (pcap_should_capture(false, false)) {
